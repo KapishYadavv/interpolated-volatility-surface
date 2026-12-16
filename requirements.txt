@@ -1,0 +1,8 @@
+numpy>=2.0
+scipy>=1.13
+PySide6-Essentials>=6.8
+pyqtgraph>=0.13.7
+matplotlib>=3.9
+requests>=2.32
+websocket-client>=1.8
+protobuf>=5.27
