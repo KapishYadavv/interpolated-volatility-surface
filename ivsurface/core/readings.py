@@ -82,10 +82,20 @@ def _window_text(n_sessions: int, span_days: float) -> str:
     return f"{n_sessions} sessions recorded"
 
 
+def realised_vol(closes, window: int = 20) -> float:
+    """Annualised close-to-close volatility over the last ``window`` sessions."""
+    c = np.asarray([x for x in closes][-(window + 1):], dtype=float)
+    if c.size < window + 1 or np.any(c <= 0):
+        return float("nan")
+    r = np.diff(np.log(c))
+    return float(np.std(r, ddof=1) * np.sqrt(252.0))
+
+
 def build_readings(res: SurfaceResult, cm30: CMMetrics | None, history: list[dict] | None = None,
-                   vix: dict | None = None) -> list[Reading]:
+                   vix: dict | None = None, closes: list[float] | None = None) -> list[Reading]:
     """Assemble readings. ``history`` rows hold daily 'atm30', 'rr30' and 'date'
-    (a datetime.date) from previous sessions; ``vix`` holds 'last' and 'closes'."""
+    (a datetime.date) from previous sessions; ``vix`` holds 'last' and 'closes';
+    ``closes`` are the underlying's daily closes, oldest first."""
     out: list[Reading] = []
     history = history or []
     sl = res.slices
@@ -121,6 +131,13 @@ def build_readings(res: SurfaceResult, cm30: CMMetrics | None, history: list[dic
                 out.append(Reading(f"{skew_side} skew", f"25Δ RR {_pts(cm30.rr25)}",
                                    "Negative means out-of-the-money puts carry higher IV than calls."))
 
+        rv = realised_vol(closes or [])
+        if np.isfinite(rv):
+            rel = "above" if cm30.atm_iv > rv else "below"
+            out.append(Reading("Realised volatility (20 sessions)", _pct(rv),
+                               f"30-day ATM IV is {rel} recent realised volatility "
+                               f"by {abs(cm30.atm_iv - rv) * 100:.1f} vol pts."))
+
     if len(sl) >= 2:
         near, far = sl[0], sl[-1]
         rel = "above" if near.atm_iv > far.atm_iv else "below"
@@ -130,10 +147,11 @@ def build_readings(res: SurfaceResult, cm30: CMMetrics | None, history: list[dic
                            f"far-month ({_pct(far.atm_iv)}, {far.expiry:%d %b})."))
 
     if vix and vix.get("last"):
-        closes = vix.get("closes") or []
-        if len(closes) >= 20:
-            pct = percentile_of(vix["last"], closes)
-            out.append(Reading("India VIX", f"{vix['last']:.2f}", f"Percentile {pct:.0f} over the last {len(closes)} sessions."))
+        vix_closes = vix.get("closes") or []
+        if len(vix_closes) >= 20:
+            pct = percentile_of(vix["last"], vix_closes)
+            win = "1 year" if len(vix_closes) >= 240 else f"last {len(vix_closes)} sessions"
+            out.append(Reading("India VIX", f"{vix['last']:.2f}", f"Percentile {pct:.0f} ({win})."))
         else:
             out.append(Reading("India VIX", f"{vix['last']:.2f}"))
     return out

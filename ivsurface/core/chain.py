@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 from dataclasses import dataclass, field
 from datetime import datetime
 
@@ -61,4 +62,15 @@ class ChainSnapshot:
     lot_size: int | None = None
 
     def copy(self) -> "ChainSnapshot":
-        return copy.deepcopy(self)
+        """Copy quote arrays (cheap); instrument key lists are shared, never mutated."""
+        exps = []
+        for e in self.expiries:
+            c = copy.copy(e)
+            for name in _ARRAYS:
+                setattr(c, name, getattr(e, name).copy())
+            exps.append(c)
+        return dataclasses.replace(self, expiries=exps)
+
+
+_ARRAYS = ("strikes", "call_bid", "call_ask", "call_ltp", "call_oi", "call_volume",
+           "put_bid", "put_ask", "put_ltp", "put_oi", "put_volume")
