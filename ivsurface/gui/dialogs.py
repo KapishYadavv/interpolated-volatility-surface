@@ -145,7 +145,7 @@ class ConnectDialog(QDialog):
             warn.setObjectName("Banner")
             warn.setWordWrap(True)
             lay.addWidget(warn)
-        lay.addWidget(_muted("You need a free Upstox API app. This is a one-time setup and takes about two minutes."))
+        lay.addWidget(_muted("You need an Upstox API app (no coding involved). This is a one-time setup and takes about two minutes."))
 
         steps = QGroupBox("One-time setup")
         sl = QVBoxLayout(steps)

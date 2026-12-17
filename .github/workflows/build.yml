@@ -1,0 +1,74 @@
+name: Test and build
+
+on:
+  push:
+    branches: [main, upstox-live-app]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m pytest -q
+
+  build:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: python -m pip install -r requirements.txt pyinstaller
+      - run: python -m PyInstaller packaging/IVSurfaceStudio.spec --noconfirm
+      - name: Self-test the executable
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath dist\IVSurfaceStudio.exe -ArgumentList "--selftest" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Self-test failed with exit code $($p.ExitCode)" }
+      - name: Checksum
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash dist\IVSurfaceStudio.exe -Algorithm SHA256).Hash
+          "$h  IVSurfaceStudio.exe" | Out-File -Encoding ascii dist\SHA256SUMS.txt
+          Get-Content dist\SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: IVSurfaceStudio
+          path: |
+            dist/IVSurfaceStudio.exe
+            dist/SHA256SUMS.txt
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: IVSurfaceStudio
+          path: dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: IV Surface Studio ${{ github.ref_name }}
+          body_path: packaging/RELEASE_NOTES.md
+          files: |
+            dist/IVSurfaceStudio.exe
+            dist/SHA256SUMS.txt
