@@ -145,7 +145,7 @@ self-test it and attach it to a release.
 ## Roadmap
 
 1. Delta-based strike axis and surface snapshots for comparing two times of day
-2. Exotic options (Asian, barrier)
+2. Multiple broker support: Zerodha (Kite), Dhan, Groww & more.  
 3. Crypto options support
 
 ## Contributing
