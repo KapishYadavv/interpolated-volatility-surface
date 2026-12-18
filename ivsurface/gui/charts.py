@@ -7,8 +7,12 @@ import pyqtgraph as pg
 from matplotlib import cm, colors
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
+from matplotlib.lines import Line2D
+from matplotlib.transforms import IdentityTransform
+from mpl_toolkits.mplot3d import proj3d
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PySide6.QtGui import QCursor
+from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QToolTip, QVBoxLayout, QWidget
 
 from ..core.surface import SliceResult, SurfaceResult
 from . import theme
@@ -30,6 +34,26 @@ def x_values(mode: str, k, strikes):
     if mode == "logm":
         return k
     return 100.0 * np.exp(k)
+
+
+def fmt_strike(K: float) -> str:
+    return f"{K:,.0f}" if K == int(K) else f"{K:,.2f}"
+
+
+def option_text(underlying: str, sl: SliceResult, i: int) -> str:
+    """Describe one market quote of a slice: the contract, its price and IVs."""
+    side = "CE" if sl.is_call[i] else "PE"
+    lines = [f"{underlying} {sl.expiry:%d %b %Y} {fmt_strike(sl.strikes[i])} {side}".strip(),
+             f"IV {sl.iv[i] * 100:.2f}%"]
+    if np.isfinite(sl.iv_bid[i]) and np.isfinite(sl.iv_ask[i]):
+        lines[1] += f"   bid/ask IV {sl.iv_bid[i] * 100:.2f} - {sl.iv_ask[i] * 100:.2f}%"
+    lines.append(f"Price {sl.price[i]:,.2f}   K/F {100 * np.exp(sl.k[i]):.1f}%")
+    if not sl.used[i]:
+        lines[-1] += "   (left out of the fit)"
+    return "\n".join(lines)
+
+
+HIT_RADIUS = 8  # pixels
 
 
 def panel_header(title: str) -> tuple[QWidget, QHBoxLayout]:
@@ -80,6 +104,15 @@ class Surface3D(QWidget):
         self._style_cbar()
         self.elev, self.azim = 26, -60
         self.drawn = False
+        # Hovered market point: ring drawn in display pixels, details in a tooltip.
+        self._pts = None        # (xyz arrays, [(slice, option)] keys) of the plotted points
+        self._mouse = None
+        self._hit_key = None
+        self._hl = Line2D([], [], linestyle="none", marker="o", markersize=8, markeredgewidth=1.6,
+                          markeredgecolor=theme.TEXT, transform=IdentityTransform(), zorder=10, visible=False)
+        self.fig.add_artist(self._hl)
+        self.canvas.mpl_connect("motion_notify_event", self._moved)
+        self.canvas.mpl_connect("figure_leave_event", self._left)
         self.placeholder = "Waiting for data"
         self._empty()
 
@@ -100,6 +133,8 @@ class Surface3D(QWidget):
         ax.tick_params(colors=theme.MUTED, labelsize=7, pad=1)
 
     def _empty(self):
+        self._pts = None
+        self._set_hit(None, redraw=False)
         self.ax.cla()
         self._style_axes()
         self.ax.set_xticks([]), self.ax.set_yticks([]), self.ax.set_zticks([])
@@ -145,18 +180,74 @@ class Surface3D(QWidget):
         self.norm.vmin, self.norm.vmax = lo, max(hi, lo + 0.5)
         ax.plot_surface(X, Y, Z, cmap=CMAP, norm=self.norm, rstride=1, cstride=1, linewidth=0.15,
                         edgecolor=(0.07, 0.08, 0.09, 0.35), antialiased=True, alpha=0.96, zorder=1)
+        self._pts = None
         if self.show_points:
-            for sl in res.slices:
+            xyz, keys = [[], [], []], []
+            for si, sl in enumerate(res.slices):
                 u = sl.used
-                ax.scatter(x_values(self.mode, sl.k[u], sl.strikes[u]), np.full(u.sum(), sl.days), sl.iv[u] * 100,
-                           s=3, c="#e8ecf0", alpha=0.55, depthshade=False, linewidths=0, zorder=2)
+                px, py, pz = x_values(self.mode, sl.k[u], sl.strikes[u]), np.full(u.sum(), sl.days), sl.iv[u] * 100
+                ax.scatter(px, py, pz, s=3, c="#e8ecf0", alpha=0.55, depthshade=False, linewidths=0, zorder=2)
+                for lst, v in zip(xyz, (px, py, pz)):
+                    lst.append(v)
+                keys += [(si, int(oi)) for oi in np.flatnonzero(u)]
+            if keys:
+                self._pts = ([np.concatenate(v) for v in xyz], keys)
         ax.set_xlabel(X_AXES[self.mode], labelpad=4)
         ax.set_ylabel("Days to expiry", labelpad=4)
         ax.set_zlabel("IV (%)", labelpad=2)
         ax.view_init(elev=self.elev, azim=self.azim)
         self.cbar.update_normal(cm.ScalarMappable(norm=self.norm, cmap=CMAP))
         self._style_cbar()
+        self._set_hit(self._pick(), redraw=False)
         self.canvas.draw_idle()
+
+    def _moved(self, ev):
+        # No highlight while dragging to rotate.
+        self._mouse = (ev.x, ev.y) if ev.inaxes is self.ax and not ev.button else None
+        self._set_hit(self._pick())
+
+    def _left(self, _ev):
+        self._mouse = None
+        self._set_hit(None)
+
+    def _pick(self):
+        """Nearest plotted market point to the mouse, as ((slice, option), display xy)."""
+        if self._mouse is None or self._pts is None:
+            return None
+        (xs, ys, zs), keys = self._pts
+        x2, y2, _ = proj3d.proj_transform(xs, ys, zs, self.ax.get_proj())
+        disp = self.ax.transData.transform(np.column_stack([x2, y2]))
+        d = np.hypot(disp[:, 0] - self._mouse[0], disp[:, 1] - self._mouse[1])
+        j = int(np.argmin(d))
+        if d[j] > HIT_RADIUS * self.canvas.device_pixel_ratio:
+            return None
+        return keys[j], disp[j]
+
+    def _set_hit(self, hit, redraw=True):
+        key = hit[0] if hit else None
+        changed = key != self._hit_key
+        self._hit_key = key
+        if hit is None:
+            self._hl.set_visible(False)
+            if changed:
+                QToolTip.hideText()
+        else:
+            si, oi = key
+            sl = self.res.slices[si]
+            self._hl.set_data([hit[1][0]], [hit[1][1]])
+            self._hl.set_markerfacecolor(theme.CALL if sl.is_call[oi] else theme.PUT)
+            self._hl.set_visible(True)
+            text = option_text(self.res.underlying, sl, oi)
+            if changed or QToolTip.text() != text:
+                QToolTip.showText(QCursor.pos(), text, self.canvas)
+        if changed and redraw:
+            self.canvas.draw_idle()
+
+    def hovered_text(self) -> str:
+        if self._hit_key is None:
+            return ""
+        si, oi = self._hit_key
+        return option_text(self.res.underlying, self.res.slices[si], oi)
 
     def showEvent(self, ev):
         super().showEvent(ev)
@@ -164,11 +255,18 @@ class Surface3D(QWidget):
             self.update_surface(self.res, force=True)
 
     def save_png(self, path: str):
+        shown = self._hl.get_visible()
+        self._hl.set_visible(False)
         self.fig.savefig(path, dpi=160, facecolor=theme.PANEL)
+        self._hl.set_visible(shown)
 
 
 class _HoverPlot(pg.PlotWidget):
-    """Plot with a crosshair readout in the top-left corner."""
+    """Plot with a crosshair readout in the top-left corner.
+
+    hover_fn(x) gives the readout for a mouse x position. pick_fn(x, y, pixel_size), if set, can instead
+    return (x, y, text) for a data point under the mouse, which is then ringed with the text as a tooltip.
+    """
 
     def __init__(self, x_label: str, y_label: str):
         super().__init__()
@@ -186,28 +284,62 @@ class _HoverPlot(pg.PlotWidget):
         self.vline = pg.InfiniteLine(angle=90, pen=pg.mkPen(theme.FAINT, style=Qt.PenStyle.DotLine))
         self.addItem(self.vline, ignoreBounds=True)
         self.vline.hide()
+        self.marker = pg.ScatterPlotItem(size=13, brush=None, pen=pg.mkPen(theme.TEXT, width=1.6))
+        self.marker.setZValue(9)
+        self.addItem(self.marker, ignoreBounds=True)
         self.scene().sigMouseMoved.connect(self._moved)
         self.hover_fn = None
+        self.pick_fn = None
+        self._last_pos = None
+        self._ringed = False
+
+    def _unring(self):
+        if self._ringed:
+            self._ringed = False
+            self.marker.setData([], [])
+            QToolTip.hideText()
+
+    def _clear(self):
+        self.readout.setText("")
+        self.vline.hide()
+        self._unring()
 
     def _moved(self, pos):
         vb = self.getPlotItem().vb
         if not self.sceneBoundingRect().contains(pos) or self.hover_fn is None:
             return
+        self._last_pos = pos
         pt = vb.mapSceneToView(pos)
-        text = self.hover_fn(pt.x())
-        if not text:
+        hit = self.pick_fn(pt.x(), pt.y(), vb.viewPixelSize()) if self.pick_fn else None
+        if hit:
+            x, y, tip = hit
+            self.marker.setData([x], [y])
+            self._ringed = True
+            self.vline.setPos(x)
+            self.vline.show()
             self.readout.setText("")
-            self.vline.hide()
+            if QToolTip.text() != tip:
+                QToolTip.showText(QCursor.pos(), tip, self)
             return
-        self.vline.setPos(pt.x())
+        self._unring()
+        x, text = pt.x(), self.hover_fn(pt.x())
+        if not text:
+            self._clear()
+            return
+        self.vline.setPos(x)
         self.vline.show()
         (x0, _), (_, y1) = vb.viewRange()
         self.readout.setPos(x0, y1)
         self.readout.setText(text)
 
+    def refresh(self):
+        """Re-run the hover for a stationary mouse after the data changed."""
+        if self._last_pos is not None:
+            self._moved(self._last_pos)
+
     def leaveEvent(self, ev):
-        self.readout.setText("")
-        self.vline.hide()
+        self._last_pos = None
+        self._clear()
         super().leaveEvent(ev)
 
 
@@ -231,6 +363,8 @@ class SmileChart(QWidget):
         lay.addWidget(head)
         self.plot = _HoverPlot(X_AXES[self.mode], "IV (%)")
         self.plot.hover_fn = self._hover
+        self.plot.pick_fn = self._pick_point
+        self._pts = None  # (x, iv %, option index) of every quote with an IV
         lay.addWidget(self.plot, 1)
         legend = self.plot.addLegend(offset=(-10, 8), labelTextColor=theme.MUTED, brush=pg.mkBrush(theme.PANEL))
         legend.setLabelTextSize("8pt")
@@ -285,6 +419,8 @@ class SmileChart(QWidget):
             for it in (self.puts, self.calls, self.excl):
                 it.setData([], [])
             self.fit.setData([], [])
+            self._pts = None
+            self.plot.refresh()
             return
         x = x_values(self.mode, sl.k, sl.strikes)
         iv = sl.iv * 100
@@ -305,6 +441,20 @@ class SmileChart(QWidget):
         xs = x[u] if u.any() else x
         self.plot.setXRange(float(np.nanmin(xs)), float(np.nanmax(xs)), padding=0.03)
         self.plot.setYRange(lo - pad, hi + pad, padding=0)
+        idx = np.flatnonzero(fin)
+        self._pts = (x[idx], iv[idx], idx)
+        self.plot.refresh()
+
+    def _pick_point(self, xv, yv, px):
+        sl = self.current_slice()
+        if sl is None or self._pts is None or not self._pts[2].size:
+            return None
+        x, y, idx = self._pts
+        d = np.hypot((x - xv) / px[0], (y - yv) / px[1])
+        j = int(np.argmin(d))
+        if d[j] > HIT_RADIUS:
+            return None
+        return float(x[j]), float(y[j]), option_text(self.res.underlying, sl, int(idx[j]))
 
     def _hover(self, xv):
         sl = self.current_slice()

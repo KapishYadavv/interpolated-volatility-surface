@@ -18,9 +18,9 @@ single `.exe` with nothing else to install.
 
 | Panel | What you see |
 |---|---|
-| **Implied volatility surface** | IV across strikes and expiries in 3D. Drag to rotate. White dots are the market quotes used. |
+| **Implied volatility surface** | IV across strikes and expiries in 3D. Drag to rotate. White dots are the market quotes used; hover over one to see that exact option (expiry, strike, CE/PE, price, IV and bid/ask IV). |
 | **Readings** | Plain-language numbers: 30-day ATM IV, IV percentile and IV rank, put/call skew versus its recent average, IV versus 20-session realised volatility, term structure shape, India VIX percentile. |
-| **Smile** | IV by strike for one expiry: OTM puts (amber), OTM calls (teal), bid/ask IV range as thin bars, and the fitted curve. The dashed line is the forward. |
+| **Smile** | IV by strike for one expiry: OTM puts (amber), OTM calls (teal), bid/ask IV range as thin bars, and the fitted curve. The dashed line is the forward. Hover over a dot to see that option's details. |
 | **ATM term structure** | ATM IV for each expiry. The diamond marks the interpolated 30-day point. |
 | **Expiries** | Forward, ATM IV, 25-delta risk reversal and butterfly, number of quotes used and fit error per expiry. |
 | **Option chain** | Calls on the left, puts on the right, IV for each option, ITM rows shaded. |
@@ -144,9 +144,10 @@ self-test it and attach it to a release.
 
 ## Roadmap
 
-1. Delta-based strike axis and surface snapshots for comparing two times of day
-2. Multiple broker support: Zerodha (Kite), Dhan, Groww & more.  
-3. Crypto options support
+1. Delta-based strike axis
+2. Surface comparison: save snapshots and compare two times of day
+3. Multiple broker support: Zerodha (Kite), Dhan, Groww & more.  
+4. Crypto options support
 
 ## Contributing
 

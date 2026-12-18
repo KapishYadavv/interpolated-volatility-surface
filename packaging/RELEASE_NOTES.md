@@ -1,5 +1,7 @@
 Live implied volatility surfaces for NSE and BSE F&O, using your own Upstox account.
 
+**New in 1.1.0:** hover over a market point on the 3D surface or the smile to highlight that exact option and see its expiry, strike, CE/PE, price, IV and bid/ask IV.
+
 **Download `IVSurfaceStudio.exe` below and double-click it.** No Python or other install needed (Windows 10/11, 64-bit).
 
 - The file is not code-signed, so Windows SmartScreen may say "Windows protected your PC". Click **More info**, then **Run anyway**.
