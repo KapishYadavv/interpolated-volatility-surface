@@ -168,6 +168,28 @@ def test_login_flow_catches_redirect(monkeypatch):
     assert result["s"].access_token == "tok-XYZ" and result["s"].valid
 
 
+def test_login_flow_reopens_same_page():
+    opened = []
+    flow = upstox_auth.LoginFlow("KEY", "SECRET", "http://127.0.0.1:5078/callback", open_browser=opened.append)
+    flow.start()
+    try:
+        flow.open_page()
+        assert len(opened) == 2 and opened[0] == opened[1] and f"state={flow.state}" in opened[1]
+    finally:
+        flow.cancel()
+        with pytest.raises(UpstoxError):
+            flow.wait(5)
+
+
+def test_delete_app_data(tmp_path):
+    from ivsurface.data.settings import delete_app_data
+    folder = tmp_path / "IVSurfaceStudio"
+    folder.mkdir()
+    Preferences(api_key="k").save(folder / "settings.json")
+    HistoryStore(folder / "history.sqlite").record("NIFTY", date(2026, 12, 1), 0.12, None, None, 24000)
+    assert delete_app_data(folder) and not folder.exists()
+
+
 def test_login_flow_rejects_bad_redirect():
     with pytest.raises(UpstoxError):
         upstox_auth.LoginFlow("k", "s", "https://example.com/cb")

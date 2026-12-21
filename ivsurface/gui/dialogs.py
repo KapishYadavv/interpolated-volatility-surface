@@ -5,10 +5,11 @@ from __future__ import annotations
 import os
 import threading
 
-from PySide6.QtCore import QObject, Qt, QUrl, Signal
+from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QGroupBox, QHBoxLayout,
-                               QLabel, QLineEdit, QMessageBox, QPushButton, QSpinBox, QTextBrowser, QVBoxLayout)
+                               QLabel, QLayout, QLineEdit, QMessageBox, QPushButton, QSpinBox, QTextBrowser, QVBoxLayout,
+                               QWidget)
 
 from .. import APP_NAME, __version__
 from ..resources import read_text
@@ -112,40 +113,61 @@ class DisclaimerDialog(QDialog):
 
 
 class _LoginRunner(QObject):
-    finished = Signal(object)   # Session or Exception
+    finished = Signal(object, object)   # flow, Session or Exception
 
     def run(self, flow: LoginFlow):
         def target():
             try:
-                self.finished.emit(flow.wait())
+                self.finished.emit(flow, flow.wait())
             except Exception as exc:  # noqa: BLE001 - shown to the user
-                self.finished.emit(exc)
+                self.finished.emit(flow, exc)
         threading.Thread(target=target, daemon=True).start()
 
 
-class ConnectDialog(QDialog):
-    """Collects API key/secret and runs the browser login. Result: session or demo."""
+def has_saved_login(prefs: Preferences, secrets: SecretStore) -> bool:
+    return bool(prefs.api_key and secrets.get("api_secret"))
 
-    def __init__(self, prefs: Preferences, secrets: SecretStore, parent=None, message: str = ""):
+
+class ConnectDialog(QDialog):
+    """Collects API key/secret and runs the browser login. Result: session or demo.
+
+    ``quick`` (when the API details are already saved) shows only the login step;
+    ``auto`` also opens the Upstox login page straight away.
+    """
+
+    def __init__(self, prefs: Preferences, secrets: SecretStore, parent=None, message: str = "",
+                 quick: bool = False, auto: bool = False):
         super().__init__(parent)
         self.prefs, self.secrets = prefs, secrets
         self.session: Session | None = None
         self.use_demo = False
         self.flow: LoginFlow | None = None
-        self.setWindowTitle("Connect Upstox account")
+        self.quick = quick and has_saved_login(prefs, secrets)
+        self.setWindowTitle("Log in to Upstox" if self.quick else "Connect Upstox account")
         self.setMinimumWidth(540)
         self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(24, 20, 24, 18)
         lay.setSpacing(12)
-        lay.addWidget(_title("Connect your Upstox account"))
+        lay.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)   # grow with wrapped status text
+        lay.addWidget(_title("Log in to Upstox" if self.quick else "Connect your Upstox account"))
         if message:
             warn = QLabel(message)
             warn.setObjectName("Banner")
             warn.setWordWrap(True)
             lay.addWidget(warn)
-        lay.addWidget(_muted("You need an Upstox API app (no coding involved). This is a one-time setup and takes about two minutes."))
+        if self.quick:
+            last = secrets.get("last_user", "")
+            who = f" Account: {last}." if last and not prefs.hide_account_name else ""
+            lay.addWidget(_muted("Your API details are saved. Upstox logins end every day at 3:30 AM, so Upstox "
+                                 "asks you to log in once each morning." + who))
+
+        self.details = QWidget()
+        dl = QVBoxLayout(self.details)
+        dl.setContentsMargins(0, 0, 0, 0)
+        dl.setSpacing(12)
+        dl.addWidget(_muted("You need an Upstox API app (no coding involved). This is a one-time setup and takes about two minutes."))
 
         steps = QGroupBox("One-time setup")
         sl = QVBoxLayout(steps)
@@ -168,7 +190,7 @@ class ConnectDialog(QDialog):
         r2.addWidget(copy_btn)
         sl.addLayout(r2)
         sl.addWidget(QLabel("3.  Copy the app's API Key and API Secret into the boxes below."))
-        lay.addWidget(steps)
+        dl.addWidget(steps)
 
         form = QFormLayout()
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
@@ -188,7 +210,9 @@ class ConnectDialog(QDialog):
         self.remember = QCheckBox("Remember on this computer (stored encrypted for your Windows user)")
         self.remember.setChecked(True)
         form.addRow("", self.remember)
-        lay.addLayout(form)
+        dl.addLayout(form)
+        lay.addWidget(self.details)
+        self.details.setVisible(not self.quick)
 
         self.status = _muted("")
         lay.addWidget(self.status)
@@ -198,6 +222,10 @@ class ConnectDialog(QDialog):
         demo.setToolTip("Explore the app with synthetic prices. No account needed.")
         demo.clicked.connect(self._demo)
         buttons.addWidget(demo)
+        if self.quick:
+            self.details_btn = QPushButton("Change API details")
+            self.details_btn.clicked.connect(self._show_details)
+            buttons.addWidget(self.details_btn)
         buttons.addStretch(1)
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.clicked.connect(self._cancel)
@@ -211,13 +239,24 @@ class ConnectDialog(QDialog):
 
         self.runner = _LoginRunner()
         self.runner.finished.connect(self._done)
+        if self.quick and auto:
+            QTimer.singleShot(0, self._login)
+
+    def _show_details(self):
+        self.details.show()
+        self.details_btn.hide()
+        self.adjustSize()
 
     def _set_busy(self, busy: bool, text: str = ""):
-        for w in (self.api_key, self.api_secret, self.redirect, self.login_btn):
+        for w in (self.api_key, self.api_secret, self.redirect):
             w.setEnabled(not busy)
+        self.login_btn.setText("Open login page again" if busy else "Log in with Upstox")
         self.status.setText(text)
 
     def _login(self):
+        if self.flow:   # already waiting: the browser tab was probably closed
+            self.flow.open_page()
+            return
         key, secret, uri = self.api_key.text().strip(), self.api_secret.text().strip(), self.redirect.text().strip()
         if not key or not secret:
             self.status.setText("Enter both the API Key and the API Secret.")
@@ -230,47 +269,53 @@ class ConnectDialog(QDialog):
             self.status.setText(str(exc))
             return
         self._set_busy(True, "Your browser has opened the Upstox login page. Finish logging in there; "
-                             "this window will continue automatically.")
+                             "this window will continue automatically. Closed the tab by mistake? "
+                             "Click Open login page again.")
         self.runner.run(self.flow)
 
-    def _done(self, result):
+    def _done(self, flow, result):
+        if flow is not self.flow:   # a cancelled attempt finishing late
+            return
         self.flow = None
         if isinstance(result, Session):
             self.prefs.api_key = self.api_key.text().strip()
             self.prefs.redirect_uri = self.redirect.text().strip()
             self.prefs.save()
             if self.remember.isChecked():
-                self.secrets.set(api_secret=self.api_secret.text().strip(), session=result.to_dict())
+                self.secrets.set(api_secret=self.api_secret.text().strip(), session=result.to_dict(),
+                                 last_user=result.user_name or None)
             else:
-                self.secrets.set(api_secret=None, session=None)
+                self.secrets.set(api_secret=None, session=None, last_user=None)
             self.session = result
             self.accept()
             return
         self._set_busy(False, f"Login failed: {result}")
 
     def _demo(self):
-        if self.flow:
-            self.flow.cancel()
         self.use_demo = True
         self.accept()
 
     def _cancel(self):
         if self.flow:
             self.flow.cancel()
+            self.flow = None
             self._set_busy(False, "Login cancelled.")
             return
         self.reject()
 
-    def closeEvent(self, ev):
+    def done(self, r):
+        # Covers Esc and the title-bar close too, so the local login server never lingers.
         if self.flow:
             self.flow.cancel()
-        super().closeEvent(ev)
+            self.flow = None
+        super().done(r)
 
 
 class SettingsDialog(QDialog):
     def __init__(self, prefs: Preferences, secrets: SecretStore, parent=None):
         super().__init__(parent)
         self.prefs, self.secrets = prefs, secrets
+        self.delete_all = False
         self.setWindowTitle("Settings")
         self.setMinimumWidth(460)
         self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
@@ -306,14 +351,24 @@ class SettingsDialog(QDialog):
         lay.addWidget(disp)
 
         acct = QGroupBox("Account and data")
-        h = QHBoxLayout(acct)
+        av = QVBoxLayout(acct)
+        h = QHBoxLayout()
         forget = QPushButton("Forget saved login")
+        forget.setToolTip("Removes the saved API key, API secret and Upstox login. Settings and history stay.")
         forget.clicked.connect(self._forget)
         h.addWidget(forget)
+        wipe = QPushButton("Delete all saved data...")
+        wipe.setToolTip("Removes everything this app has saved on this computer, then closes the app.")
+        wipe.clicked.connect(self._delete_all)
+        h.addWidget(wipe)
+        h.addStretch(1)
+        av.addLayout(h)
+        h2 = QHBoxLayout()
         folder = QPushButton("Open data folder")
         folder.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(app_dir()))))
-        h.addWidget(folder)
-        h.addStretch(1)
+        h2.addWidget(folder)
+        h2.addStretch(1)
+        av.addLayout(h2)
         lay.addWidget(acct)
 
         row = QHBoxLayout()
@@ -332,6 +387,21 @@ class SettingsDialog(QDialog):
         self.prefs.api_key = ""
         self.prefs.save()
         QMessageBox.information(self, "Settings", "Saved login removed. You will be asked to log in next time.")
+
+    def _delete_all(self):
+        text = ("This removes everything IV Surface Studio has saved on this computer:\n\n"
+                "•  API key, API secret and Upstox login\n"
+                "•  Settings and window layout\n"
+                "•  The IV history recorded on this computer (used for percentiles and averages; "
+                "it cannot be downloaded again)\n"
+                "•  The cached instrument list and the log file\n\n"
+                "The app closes afterwards. Files you exported (CSV, PNG) are not touched.")
+        answer = QMessageBox.warning(self, "Delete all saved data", text,
+                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                                     QMessageBox.StandardButton.Cancel)
+        if answer == QMessageBox.StandardButton.Yes:
+            self.delete_all = True
+            self.accept()
 
     def _save(self):
         p = self.prefs

@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import shutil
 import sys
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
@@ -22,6 +23,17 @@ def app_dir() -> Path:
     path = Path(base) / APP_DIR_NAME
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def delete_app_data(path: Path | None = None) -> bool:
+    """Remove the whole app folder: settings, saved login, recorded IV history, caches and the log.
+
+    Call only once nothing holds files open (worker stopped, log closed, lock released).
+    Returns True if the folder is gone.
+    """
+    path = path or app_dir()
+    shutil.rmtree(path, ignore_errors=True)
+    return not path.exists()
 
 
 # ---------------------------------------------------------------- DPAPI ----
@@ -115,6 +127,7 @@ class Preferences:
     wing_sd: float = 3.5
     x_axis: str = "moneyness"         # moneyness | strike | logm
     refresh_ms: int = 1000
+    hide_account_name: bool = False   # e.g. for screenshots and screen sharing
     window_geometry: str = ""
     extra: dict = field(default_factory=dict)
 

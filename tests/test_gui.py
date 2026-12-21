@@ -82,3 +82,56 @@ def test_demo_end_to_end(qapp, tmp_path, monkeypatch):
         assert pts[0][4] == "type" and {r[4] for r in pts[1:]} == {"CE", "PE"}
     finally:
         win.close()
+
+
+def test_quick_login_opens_browser_straight_away(qapp, tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    from ivsurface.data import upstox_auth
+    from ivsurface.data.settings import Preferences, SecretStore
+    from ivsurface.gui.dialogs import ConnectDialog
+
+    opened = []
+    monkeypatch.setattr(upstox_auth.webbrowser, "open", opened.append)
+    prefs = Preferences(disclaimer_accepted=1, api_key="KEY", redirect_uri="http://127.0.0.1:5079/callback")
+    secrets = SecretStore(tmp_path / "s.bin")
+    secrets.set(api_secret="SECRET", last_user="Test User")
+
+    dlg = ConnectDialog(prefs, secrets, quick=True, auto=True)
+    dlg.show()
+    try:
+        assert dlg.quick and not dlg.details.isVisible()
+        assert _wait_for(lambda: len(opened) == 1, 3000) and "client_id=KEY" in opened[0]
+        assert dlg.login_btn.text() == "Open login page again"
+        dlg.login_btn.click()   # tab closed by mistake: same attempt, page opened again
+        assert len(opened) == 2 and opened[1] == opened[0]
+        dlg.details_btn.click()
+        assert dlg.details.isVisible()
+    finally:
+        dlg.reject()
+    assert dlg.flow is None
+
+    prefs.hide_account_name = True
+    assert ConnectDialog(prefs, secrets, quick=True).quick
+    # Without a saved secret the full setup is shown even when quick is asked for.
+    assert not ConnectDialog(prefs, SecretStore(tmp_path / "empty.bin"), quick=True).quick
+
+
+def test_hide_account_name(qapp, tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    from ivsurface.data.settings import Preferences, SecretStore
+    from ivsurface.gui.main_window import MainWindow
+
+    win = MainWindow(Preferences(disclaimer_accepted=1), SecretStore(tmp_path / "s.bin"))
+    try:
+        win._set_account("Test User")
+        assert win.acct_lbl.text() == "Upstox: Test User"
+        win.act_hide_name.setChecked(True)
+        assert win.acct_lbl.text() == "Upstox connected" and win.prefs.hide_account_name
+        assert Preferences.load().hide_account_name
+        win.act_hide_name.setChecked(False)
+        assert win.acct_lbl.text() == "Upstox: Test User"
+        win.use_demo()
+        win.act_hide_name.setChecked(True)
+        assert win.acct_lbl.text() == "Demo data"
+    finally:
+        win.close()

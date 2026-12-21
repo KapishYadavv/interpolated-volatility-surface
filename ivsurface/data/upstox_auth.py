@@ -68,11 +68,11 @@ def authorize_url(api_key: str, redirect_uri: str, state: str) -> str:
 class LoginFlow:
     """Runs one login attempt. ``wait()`` blocks until success, failure or cancel."""
 
-    def __init__(self, api_key: str, api_secret: str, redirect_uri: str, open_browser=webbrowser.open):
+    def __init__(self, api_key: str, api_secret: str, redirect_uri: str, open_browser=None):
         self.api_key, self.api_secret, self.redirect_uri = api_key.strip(), api_secret.strip(), redirect_uri.strip()
         self.host, self.port, self.path = validate_redirect(self.redirect_uri)
         self.state = secrets.token_urlsafe(16)
-        self.open_browser = open_browser
+        self.open_browser = open_browser or webbrowser.open
         self._done = threading.Event()
         self._code: str | None = None
         self._error: str | None = None
@@ -119,6 +119,10 @@ class LoginFlow:
             raise UpstoxError(f"Port {self.port} is in use by another program. Close it, or change the "
                               f"redirect URL (here and in your Upstox app) to a different port.") from exc
         threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        self.open_page()
+
+    def open_page(self):
+        """Open (or reopen, e.g. after the tab was closed) the Upstox login page for this attempt."""
         self.open_browser(authorize_url(self.api_key, self.redirect_uri, self.state))
 
     def cancel(self):

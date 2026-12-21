@@ -13,7 +13,7 @@ from PySide6.QtGui import QIcon  # noqa: E402
 from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 from .. import APP_NAME, __version__  # noqa: E402
-from ..data.settings import Preferences, SecretStore, app_dir  # noqa: E402
+from ..data.settings import Preferences, SecretStore, app_dir, delete_app_data  # noqa: E402
 from ..resources import resource  # noqa: E402
 
 
@@ -95,7 +95,24 @@ def main(argv=None) -> int:
     win = MainWindow(prefs, SecretStore())
     win.show()
     win.start()
-    return app.exec()
+    code = app.exec()
+    if win.wipe_requested:
+        _delete_everything(lock)
+    return code
+
+
+def _delete_everything(lock: QLockFile):
+    """Settings > Delete all saved data: remove the app folder after everything has let go of it."""
+    folder = app_dir()
+    lock.unlock()
+    logging.shutdown()
+    for h in logging.root.handlers[:]:
+        logging.root.removeHandler(h)
+    if delete_app_data(folder):
+        QMessageBox.information(None, APP_NAME, "All data saved by this app has been deleted.")
+    else:
+        QMessageBox.warning(None, APP_NAME, "Some files could not be deleted. You can delete this folder "
+                                            f"yourself:\n\n{folder}")
 
 
 if __name__ == "__main__":

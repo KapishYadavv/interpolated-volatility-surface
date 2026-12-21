@@ -44,6 +44,8 @@ class MainWindow(QMainWindow):
         self.prefs, self.secrets = prefs, secrets
         self.kind = None
         self.session: Session | None = None
+        self.acct_name: str | None = None   # None unless an Upstox account is connected
+        self.wipe_requested = False
         self.payload: Payload | None = None
         self.current_und: str | None = None
         self.expiry_actions: list[QAction] = []
@@ -84,6 +86,12 @@ class MainWindow(QMainWindow):
             act.setChecked(key == self.prefs.x_axis)
             act.triggered.connect(lambda _=False, k=key: self.set_x_axis(k))
             grp.addAction(act)
+        v.addSeparator()
+        self.act_hide_name = v.addAction("Hide account name")
+        self.act_hide_name.setCheckable(True)
+        self.act_hide_name.setChecked(self.prefs.hide_account_name)
+        self.act_hide_name.setToolTip("Show only \"Upstox connected\", e.g. for screenshots and screen sharing.")
+        self.act_hide_name.toggled.connect(self.set_hide_account)
         h = mb.addMenu("&Help")
         h.addAction("Upstox setup guide", lambda: QDesktopServices.openUrl(QUrl(SETUP_GUIDE)))
         h.addAction("Full disclaimer", lambda: FullDisclaimerDialog(self).exec())
@@ -209,7 +217,7 @@ class MainWindow(QMainWindow):
         self.worker.status.connect(self.set_state)
         self.worker.failed.connect(self._on_failed)
         self.worker.expired.connect(self._on_expired)
-        self.worker.profile.connect(lambda name: self.acct_lbl.setText(f"Upstox: {name}" if name else "Upstox connected"))
+        self.worker.profile.connect(self._set_account)
         self.thread_.start()
         self._push_config()
 
@@ -242,10 +250,11 @@ class MainWindow(QMainWindow):
         if sess and sess.valid:
             self.connect_session(sess)
         else:
-            QTimer.singleShot(150, self.prompt_login)
+            # API details saved: go straight to the Upstox login page (the daily 3:30 AM expiry).
+            QTimer.singleShot(150, lambda: self.prompt_login(quick=True, auto=True))
 
-    def prompt_login(self, message: str = ""):
-        dlg = ConnectDialog(self.prefs, self.secrets, self, message)
+    def prompt_login(self, message: str = "", quick: bool = False, auto: bool = False):
+        dlg = ConnectDialog(self.prefs, self.secrets, self, message, quick=quick, auto=auto)
         if dlg.exec() != ConnectDialog.DialogCode.Accepted:
             if self.kind is None:
                 self.set_state("idle", "Not connected. Use Account > Connect, or Account > Use demo data.")
@@ -254,10 +263,23 @@ class MainWindow(QMainWindow):
             self.use_demo()
         elif dlg.session:
             self.connect_session(dlg.session)
+            # The browser had focus during the login; bring the app back (Windows may only flash the taskbar).
+            self.raise_()
+            self.activateWindow()
+
+    def _set_account(self, name: str):
+        self.acct_name = name
+        self.acct_lbl.setText(f"Upstox: {name}" if name and not self.prefs.hide_account_name else "Upstox connected")
+
+    def set_hide_account(self, hide: bool):
+        self.prefs.hide_account_name = hide
+        self.prefs.save()
+        if self.acct_name is not None:
+            self._set_account(self.acct_name)
 
     def connect_session(self, sess: Session):
         self.session = sess
-        self.acct_lbl.setText(f"Upstox: {sess.user_name}" if sess.user_name else "Upstox connected")
+        self._set_account(sess.user_name)
         self.connect_btn.setText("Switch account")
         self.connect_btn.setObjectName("")
         self.connect_btn.style().unpolish(self.connect_btn)
@@ -267,6 +289,7 @@ class MainWindow(QMainWindow):
         self.req_upstox.emit(sess.access_token)
 
     def use_demo(self):
+        self.acct_name = None
         self.acct_lbl.setText("Demo data")
         self.set_state("connecting", "Starting demo market...")
         self.req_demo.emit()
@@ -274,6 +297,7 @@ class MainWindow(QMainWindow):
     def logout(self):
         self.secrets.set(session=None)
         self.session = None
+        self.acct_name = None
         self.acct_lbl.setText("Not connected")
         self.connect_btn.setText("Connect Upstox")
         self.prompt_login()
@@ -286,7 +310,7 @@ class MainWindow(QMainWindow):
         self.secrets.set(session=None)
         self.set_state("expired", "Upstox session ended.")
         self.prompt_login("Your Upstox session has ended. Upstox sessions expire every day at 3:30 AM. "
-                          "Log in again to continue.")
+                          "Log in again to continue.", quick=True)
 
     # -------------------------------------------------------- selection ----
 
@@ -449,12 +473,20 @@ class MainWindow(QMainWindow):
     # ---------------------------------------------------------- settings ----
 
     def open_settings(self):
-        if SettingsDialog(self.prefs, self.secrets, self).exec():
-            self._push_config()
+        dlg = SettingsDialog(self.prefs, self.secrets, self)
+        if not dlg.exec():
+            return
+        if dlg.delete_all:
+            # The folder is removed in app.main() once the worker, log and lock have let go of it.
+            self.wipe_requested = True
+            self.close()
+            return
+        self._push_config()
 
     def closeEvent(self, ev):
-        self.prefs.window_geometry = bytes(self.saveGeometry().toBase64()).decode()
-        self.prefs.save()
+        if not self.wipe_requested:
+            self.prefs.window_geometry = bytes(self.saveGeometry().toBase64()).decode()
+            self.prefs.save()
         self.req_shutdown.emit()
         self.thread_.quit()
         self.thread_.wait(3000)

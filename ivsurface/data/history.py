@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -31,8 +32,15 @@ class HistoryStore:
         with self._conn() as c:
             c.execute(SCHEMA)
 
+    @contextmanager
     def _conn(self):
-        return sqlite3.connect(self.path, timeout=5)
+        # sqlite3's own context manager only commits; close too so the file is never held open.
+        c = sqlite3.connect(self.path, timeout=5)
+        try:
+            with c:
+                yield c
+        finally:
+            c.close()
 
     def record(self, underlying: str, day: date, atm30: float, rr30: float | None, bf30: float | None, spot: float):
         def clean(x):
