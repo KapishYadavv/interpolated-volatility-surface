@@ -15,10 +15,12 @@ from ..core.chain import ChainSnapshot
 from ..core.readings import CMMetrics, Reading, build_readings, constant_maturity
 from ..core.surface import SurfaceConfig, SurfaceResult, build_surface
 from ..core.timeutil import now_ist
+from ..data.broker import BrokerError, Session, TokenExpired, broker_info
 from ..data.history import HistoryStore
-from ..data.instruments import InstrumentMaster
-from ..data.source import DemoSource, Source, UpstoxSource
-from ..data.upstox_api import TokenExpired, UpstoxClient, UpstoxError
+from ..data.instruments import InstrumentMaster, KiteInstrumentMaster
+from ..data.kite_api import KiteClient
+from ..data.source import DemoSource, KiteSource, Source, UpstoxSource
+from ..data.upstox_api import UpstoxClient
 
 log = logging.getLogger(__name__)
 HISTORY_EVERY_S = 60.0
@@ -58,7 +60,7 @@ class Worker(QObject):
         self.hist_rows: list[dict] = []
         self.hist_for = None
         self.last_hist_write = 0.0
-        self.master = InstrumentMaster()
+        self.masters: dict[str, InstrumentMaster] = {}
 
     @Slot()
     def start(self):
@@ -82,23 +84,30 @@ class Worker(QObject):
         self._swap_source(DemoSource())
         self.ready.emit("demo", self.source.underlyings())
 
-    @Slot(str)
-    def init_upstox(self, token: str):
+    @Slot(object)
+    def init_broker(self, sess: Session):
+        name = broker_info(sess.broker).name
         try:
-            client = UpstoxClient(token)
-            self.status.emit("connecting", "Checking Upstox session...")
+            if sess.broker == "kite":
+                client = KiteClient(sess.api_key, sess.access_token)
+                master, source = KiteInstrumentMaster(client), KiteSource
+            else:
+                client = UpstoxClient(sess.access_token)
+                master, source = self.masters.get("upstox") or InstrumentMaster(), UpstoxSource
+            self.status.emit("connecting", f"Checking {name} session...")
             prof = client.profile() or {}
             self.profile.emit(prof.get("user_name") or prof.get("user_id") or "")
-            self.master.load(progress=lambda m: self.status.emit("connecting", m))
-            self._swap_source(UpstoxSource(client, self.master))
-            self.ready.emit("upstox", self.source.underlyings())
+            master.load(progress=lambda m: self.status.emit("connecting", m))
+            self.masters[sess.broker] = master
+            self._swap_source(source(client, master))
+            self.ready.emit(source.kind, self.source.underlyings())
         except TokenExpired:
             self.expired.emit()
-        except UpstoxError as exc:
+        except BrokerError as exc:
             self.failed.emit(str(exc))
         except Exception as exc:  # noqa: BLE001 - e.g. no internet for the contract list
             log.error(traceback.format_exc())
-            self.failed.emit(f"Could not load the contract list from Upstox: {exc}")
+            self.failed.emit(f"Could not load the contract list from {name}: {exc}")
 
     @Slot(str)
     def list_expiries(self, und_id: str):
@@ -115,7 +124,7 @@ class Worker(QObject):
         except TokenExpired:
             self.expired.emit()
             return
-        except UpstoxError as exc:
+        except BrokerError as exc:
             self.failed.emit(str(exc))
             return
         except Exception as exc:  # noqa: BLE001
@@ -184,7 +193,7 @@ class Worker(QObject):
             allq = np.concatenate(quotes) if quotes else np.array([])
             share = float(np.mean(allq > 0)) if allq.size else 0.0
 
-            if (self.source.kind == "upstox" and cm30 is not None and self.history is not None
+            if (self.source.kind != "demo" and cm30 is not None and self.history is not None
                     and time.monotonic() - self.last_hist_write > HISTORY_EVERY_S and share > 0.2):
                 self.history.record(self.und_id, now_ist().date(), cm30.atm_iv, cm30.rr25, cm30.bf25, snap.spot)
                 self.last_hist_write = time.monotonic()

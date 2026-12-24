@@ -118,7 +118,9 @@ DISCLAIMER_VERSION = 1
 @dataclass
 class Preferences:
     disclaimer_accepted: int = 0      # DISCLAIMER_VERSION the user last accepted
-    api_key: str = ""
+    broker: str = "upstox"            # upstox | kite: the account the app logs in to
+    api_key: str = ""                 # Upstox API key
+    kite_api_key: str = ""
     redirect_uri: str = DEFAULT_REDIRECT
     last_underlying: str = "NIFTY"
     max_expiries: int = 6

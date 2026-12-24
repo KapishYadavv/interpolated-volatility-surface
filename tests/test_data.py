@@ -7,14 +7,16 @@ import numpy as np
 import pytest
 
 from ivsurface.core.timeutil import IST
-from ivsurface.data import upstox_auth
+from ivsurface.data import kite_api, login, upstox_api
+from ivsurface.data.broker import BrokerError, Session, TokenExpired
 from ivsurface.data.feed import build_request, decode
 from ivsurface.data.history import HistoryStore
 from ivsurface.data.instruments import parse_master, sort_underlyings
 from ivsurface.data.proto import MarketDataFeedV3_pb2 as pb
 from ivsurface.data.settings import Preferences, SecretStore
 from ivsurface.data.source import DemoSource, UpstoxSource
-from ivsurface.data.upstox_api import RateLimiter, UpstoxError, parse_option_chain, token_expiry
+from ivsurface.data.broker import RateLimiter
+from ivsurface.data.upstox_api import parse_option_chain, token_expiry
 
 MASTER = [
     {"segment": "NSE_FO", "name": "NIFTY", "exchange": "NSE", "expiry": 1797964199000, "instrument_type": "CE",
@@ -98,7 +100,7 @@ def test_upstox_source_applies_ticks():
             return parse_option_chain(CHAIN_ROWS, exp)
 
         def feed_url(self):
-            raise UpstoxError("offline")
+            raise BrokerError("offline")
 
     class FakeMaster:
         underlyings = parse_master(MASTER)
@@ -154,8 +156,8 @@ def test_history_store(tmp_path):
 
 def test_login_flow_catches_redirect(monkeypatch):
     opened = []
-    flow = upstox_auth.LoginFlow("KEY", "SECRET", "http://127.0.0.1:5077/callback", open_browser=opened.append)
-    monkeypatch.setattr(upstox_auth, "exchange_code",
+    flow = login.LoginFlow("upstox", "KEY", "SECRET", "http://127.0.0.1:5077/callback", open_browser=opened.append)
+    monkeypatch.setattr(upstox_api, "exchange_code",
                         lambda code, k, s, r: {"access_token": f"tok-{code}", "user_name": "Test User", "user_id": "U1"})
     flow.start()
     assert "client_id=KEY" in opened[0] and "redirect_uri=http%3A%2F%2F127.0.0.1%3A5077%2Fcallback" in opened[0]
@@ -170,14 +172,14 @@ def test_login_flow_catches_redirect(monkeypatch):
 
 def test_login_flow_reopens_same_page():
     opened = []
-    flow = upstox_auth.LoginFlow("KEY", "SECRET", "http://127.0.0.1:5078/callback", open_browser=opened.append)
+    flow = login.LoginFlow("upstox", "KEY", "SECRET", "http://127.0.0.1:5078/callback", open_browser=opened.append)
     flow.start()
     try:
         flow.open_page()
         assert len(opened) == 2 and opened[0] == opened[1] and f"state={flow.state}" in opened[1]
     finally:
         flow.cancel()
-        with pytest.raises(UpstoxError):
+        with pytest.raises(BrokerError):
             flow.wait(5)
 
 
@@ -191,5 +193,204 @@ def test_delete_app_data(tmp_path):
 
 
 def test_login_flow_rejects_bad_redirect():
-    with pytest.raises(UpstoxError):
-        upstox_auth.LoginFlow("k", "s", "https://example.com/cb")
+    with pytest.raises(BrokerError):
+        login.LoginFlow("upstox", "k", "s", "https://example.com/cb")
+
+
+# ----------------------------------------------------------------- kite ----
+
+KITE_ROWS = [
+    {"instrument_token": "1001", "tradingsymbol": "NIFTY26DEC24000CE", "name": "NIFTY", "expiry": "2026-12-29",
+     "strike": "24000.0", "lot_size": "65", "instrument_type": "CE", "exchange": "NFO"},
+    {"instrument_token": "1002", "tradingsymbol": "NIFTY26DEC24000PE", "name": "NIFTY", "expiry": "2026-12-29",
+     "strike": "24000.0", "lot_size": "65", "instrument_type": "PE", "exchange": "NFO"},
+    {"instrument_token": "1003", "tradingsymbol": "NIFTY26DEC24100CE", "name": "NIFTY", "expiry": "2026-12-29",
+     "strike": "24100.0", "lot_size": "65", "instrument_type": "CE", "exchange": "NFO"},
+    {"instrument_token": "1009", "tradingsymbol": "NIFTY26DECFUT", "name": "NIFTY", "expiry": "2026-12-29",
+     "strike": "0", "lot_size": "65", "instrument_type": "FUT", "exchange": "NFO"},
+    {"instrument_token": "2001", "tradingsymbol": "M&M26DEC3000CE", "name": "M&M", "expiry": "2026-12-29",
+     "strike": "3000.0", "lot_size": "200", "instrument_type": "CE", "exchange": "NFO"},
+    {"instrument_token": "3001", "tradingsymbol": "SENSEX26D2485000CE", "name": "SENSEX", "expiry": "2026-12-24",
+     "strike": "85000.0", "lot_size": "20", "instrument_type": "CE", "exchange": "BFO"},
+    {"instrument_token": "4001", "tradingsymbol": "ABCFUT", "name": "ABC", "expiry": "2026-12-29",
+     "strike": "0", "lot_size": "1", "instrument_type": "FUT", "exchange": "NFO"},
+]
+
+
+def _depth(bid, ask):
+    return {"buy": [{"price": bid, "quantity": 75, "orders": 1}], "sell": [{"price": ask, "quantity": 75, "orders": 1}]}
+
+
+KITE_QUOTES = {
+    "NSE:NIFTY 50": {"instrument_token": 256265, "last_price": 24050.5},
+    "NFO:NIFTY26DEC24000CE": {"instrument_token": 1001, "last_price": 130, "oi": 100, "volume": 5,
+                              "depth": _depth(129, 131)},
+    "NFO:NIFTY26DEC24000PE": {"instrument_token": 1002, "last_price": 80, "depth": _depth(0, 0)},
+    "NFO:NIFTY26DECFUT": {"instrument_token": 1009, "last_price": 24110},
+}
+
+
+def test_parse_kite_master():
+    from ivsurface.data.instruments import parse_kite_master
+    unds = parse_kite_master(KITE_ROWS)
+    assert set(unds) == {"NIFTY", "M&M", "SENSEX"}   # futures-only names are left out
+    nifty = unds["NIFTY"]
+    assert nifty.key == "NSE:NIFTY 50" and nifty.kind == "INDEX" and nifty.exchange == "NSE" and nifty.lot_size == 65
+    exp = nifty.expiries(datetime(2026, 12, 1, tzinfo=IST))
+    assert len(exp) == 1 and exp[0].hour == 15 and exp[0].minute == 30
+    assert {c.symbol for c in nifty.options_for(exp[0])} == {"NFO:NIFTY26DEC24000CE", "NFO:NIFTY26DEC24000PE",
+                                                             "NFO:NIFTY26DEC24100CE"}
+    assert nifty.future_for(exp[0]).instrument_key == "1009"
+    assert unds["M&M"].key == "NSE:M&M" and unds["M&M"].kind == "EQUITY"
+    assert unds["SENSEX"].key == "BSE:SENSEX" and unds["SENSEX"].exchange == "BSE"
+
+
+def _kite_full_packet(token, ltp, volume, oi, bid, ask):
+    import struct
+    pkt = bytearray(184)
+    struct.pack_into(">II", pkt, 0, token, ltp)
+    struct.pack_into(">I", pkt, 16, volume)
+    struct.pack_into(">I", pkt, 48, oi)
+    struct.pack_into(">IIH", pkt, 64, 75, bid, 2)          # best bid: qty, price, orders
+    struct.pack_into(">IIH", pkt, 64 + 60, 50, ask, 1)     # best offer
+    return bytes(pkt)
+
+
+def test_kite_ticks_parse_full_and_index_packets():
+    import struct
+    from ivsurface.data.kite_feed import parse_ticks
+    opt = _kite_full_packet((1001 << 8) | 2, 8150, 1200, 3400, 8100, 8200)   # NFO segment
+    idx = struct.pack(">IIIIIIII", (256265 << 8) | 9, 2406000, 0, 0, 0, 0, 0, 0)
+    frame = struct.pack(">H", 2) + struct.pack(">H", len(opt)) + opt + struct.pack(">H", len(idx)) + idx
+    ticks = parse_ticks(frame)
+    t = ticks[str((1001 << 8) | 2)]
+    assert t.ltp == 81.5 and t.bid == 81.0 and t.ask == 82.0 and t.oi == 3400 and t.volume == 1200
+    i = ticks[str((256265 << 8) | 9)]
+    assert i.ltp == 24060.0 and i.bid is None
+    assert parse_ticks(b"\x00") == {}   # heartbeat
+
+
+def test_kite_feed_sends_subscribe_and_mode():
+    import json
+    from ivsurface.data.kite_feed import KiteFeed
+    sent = []
+    feed = KiteFeed(lambda: "wss://x", lambda ticks: None)
+    feed.ws = type("WS", (), {"send": lambda self, m: sent.append(json.loads(m))})()
+    feed.connected = True
+    feed.set_subscriptions({"full": ["11", "12"]})
+    assert sent == [{"a": "subscribe", "v": [11, 12]}, {"a": "mode", "v": ["full", [11, 12]]}]
+    feed.set_subscriptions({"full": ["12"]})
+    assert sent[-1] == {"a": "unsubscribe", "v": [11]}
+
+
+class FakeKite:
+    def __init__(self, quotes):
+        self.quotes_data, self.calls = quotes, []
+
+    def quotes(self, symbols):
+        self.calls.append(symbols)
+        return {s: self.quotes_data[s] for s in symbols if s in self.quotes_data}
+
+    def ws_url(self):
+        raise BrokerError("offline")
+
+
+def _kite_source(quotes):
+    from ivsurface.data.instruments import parse_kite_master
+    from ivsurface.data.source import KiteSource
+
+    class Master:
+        underlyings = parse_kite_master(KITE_ROWS)
+
+    src = KiteSource(FakeKite(quotes), Master())
+    src._start_stream = lambda: setattr(src, "subscribed_spot", src.snap.spot)
+    exp = Master.underlyings["NIFTY"].expiries(datetime(2026, 12, 1, tzinfo=IST))
+    src.open("NIFTY", exp)
+    return src, exp
+
+
+def test_kite_source_builds_chain_from_quotes_and_ticks():
+    from ivsurface.data.feed import Tick
+    src, exp = _kite_source(KITE_QUOTES)
+    assert src.client.calls[0][0] == "NSE:NIFTY 50" and len(src.client.calls) == 1
+    snap = src.snapshot()
+    ch = snap.expiries[0]
+    assert snap.spot == 24050.5 and snap.underlying_key == "256265" and ch.expiry == exp[0]
+    assert list(ch.strikes) == [24000, 24100] and ch.call_keys == ["1001", "1003"] and ch.put_keys == ["1002", None]
+    assert ch.call_bid[0] == 129 and ch.call_ask[0] == 131 and ch.call_oi[0] == 100
+    assert ch.put_bid[0] == 0 and ch.put_ltp[0] == 80 and np.isnan(ch.call_ltp[1])
+    assert ch.future_price == 24110
+    assert sorted(src._subscriptions(src._stream_keys(), snap.underlying_key)["full"]) == ["1001", "1002", "1003", "256265"]
+
+    src._on_ticks({"1003": Tick(ltp=60, bid=59, ask=61), "256265": Tick(ltp=24070)})
+    snap = src.snapshot()
+    assert snap.spot == 24070 and snap.expiries[0].call_bid[1] == 59
+
+    spot, fresh = src._fetch(exp[0])
+    assert spot == 24050.5 and fresh.call_bid[0] == 129
+
+
+def test_kite_source_falls_back_to_future_without_spot_quote():
+    quotes = {k: v for k, v in KITE_QUOTES.items() if k != "NSE:NIFTY 50"}
+    src, _ = _kite_source(quotes)
+    snap = src.snapshot()
+    assert snap.spot == 24110 and snap.underlying_key == "NSE:NIFTY 50"
+    assert sorted(src._subscriptions(src._stream_keys(), snap.underlying_key)["full"]) == ["1001", "1002", "1003"]
+
+
+class _Resp:
+    def __init__(self, status, body):
+        self.status_code, self.body, self.ok = status, body, status < 400
+
+    def json(self):
+        return self.body
+
+
+def test_kite_errors_map_to_friendly_messages():
+    assert isinstance(kite_api._friendly_error(_Resp(403, {"error_type": "TokenException", "message": "x"})),
+                      TokenExpired)
+    err = kite_api._friendly_error(_Resp(403, {"error_type": "PermissionException", "message": "x"}))
+    assert not isinstance(err, TokenExpired) and "Kite Connect plan" in str(err)
+    assert "rate limit" in str(kite_api._friendly_error(_Resp(429, {})))
+
+
+def test_kite_token_expiry_is_next_0600():
+    assert kite_api.token_expiry(datetime(2026, 12, 17, 10, 0, tzinfo=IST)) == datetime(2026, 12, 18, 6, 0, tzinfo=IST)
+    assert kite_api.token_expiry(datetime(2026, 12, 17, 5, 0, tzinfo=IST)) == datetime(2026, 12, 17, 6, 0, tzinfo=IST)
+
+
+def test_kite_login_flow_catches_request_token(monkeypatch):
+    import hashlib
+    posted = {}
+
+    def fake_post(url, data=None, **kw):
+        posted.update(data, url=url)
+        return _Resp(200, {"status": "success", "data": {"access_token": "AT", "user_name": "Kite User",
+                                                          "user_id": "AB1234"}})
+
+    monkeypatch.setattr(kite_api.requests, "post", fake_post)
+    opened = []
+    flow = login.LoginFlow("kite", "KEY", "SECRET", "http://127.0.0.1:5080/callback", open_browser=opened.append)
+    flow.start()
+    assert opened[0].startswith("https://kite.zerodha.com/connect/login?v=3&api_key=KEY")
+    assert "redirect_params=state%3D" in opened[0]
+    result = {}
+    t = threading.Thread(target=lambda: result.update(s=flow.wait(10)))
+    t.start()
+    page = urllib.request.urlopen("http://127.0.0.1:5080/callback?action=login&status=success"
+                                  f"&request_token=RT&state={flow.state}").read()
+    t.join(10)
+    assert b"Login complete" in page
+    assert posted["checksum"] == hashlib.sha256(b"KEYRTSECRET").hexdigest() and posted["request_token"] == "RT"
+    s = result["s"]
+    assert s.broker == "kite" and s.api_key == "KEY" and s.access_token == "AT" and s.valid
+    assert s.expires_at.hour == 6
+
+
+def test_session_roundtrip_keeps_broker():
+    s = Session("tok", "U1", "Name", "", datetime(2030, 1, 1, tzinfo=IST), broker="kite", api_key="K")
+    back = Session.from_dict(s.to_dict())
+    assert back.broker == "kite" and back.api_key == "K"
+    old = s.to_dict()
+    del old["broker"], old["api_key"]            # saved by v1.2.0
+    assert Session.from_dict(old).broker == "upstox"

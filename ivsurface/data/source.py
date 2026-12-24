@@ -1,9 +1,11 @@
 """Market data sources with a common interface for the app's worker thread.
 
-``UpstoxSource`` takes a REST snapshot of the option chain for each selected
-expiry, then streams quotes for the strikes nearest the money over the V3
-websocket. If the stream is unavailable it keeps the chain fresh by polling the
-REST option chain within Upstox's rate limits. ``DemoSource`` needs no account.
+``LiveSource`` holds what both brokers share: a REST snapshot of the option chain
+for each selected expiry, then a stream of quotes for the strikes nearest the
+money. If the stream is unavailable it keeps the chain fresh by polling REST
+within the broker's rate limits. ``UpstoxSource`` uses Upstox's option chain
+call and V3 feed; ``KiteSource`` builds chains from Zerodha's instrument list
+and quotes and streams from Kite Ticker. ``DemoSource`` needs no account.
 """
 
 from __future__ import annotations
@@ -17,14 +19,16 @@ import numpy as np
 
 from ..core.chain import ChainSnapshot, ExpiryChain
 from ..core.timeutil import now_ist
+from .broker import BrokerError, TokenExpired
 from .demo import DEMO_UNDERLYINGS, DemoMarket, demo_expiries
 from .feed import MarketFeed, Tick
-from .instruments import INDIA_VIX_KEY, InstrumentMaster
-from .upstox_api import TokenExpired, UpstoxClient, UpstoxError
+from .instruments import INDIA_VIX_KEY, KITE_INDIA_VIX, InstrumentMaster, Underlying
+from .kite_api import KiteClient, apply_quote
+from .kite_feed import KiteFeed
 
 log = logging.getLogger(__name__)
 
-MAX_STREAM_KEYS = 1500          # comfortably inside Upstox's per-connection limits
+MAX_STREAM_KEYS = 1500          # comfortably inside both brokers' per-connection limits
 RESYNC_STREAMING_S = 20.0       # REST refresh of one expiry while the stream is healthy
 RESYNC_POLLING_S = 1.5          # REST refresh of one expiry when there is no stream
 STALE_STREAM_S = 15.0
@@ -107,18 +111,22 @@ class DemoSource(Source):
         return "demo", "Demo mode: synthetic prices, not market data"
 
 
-# --------------------------------------------------------------- upstox ----
+# ----------------------------------------------------------------- live ----
 
-class UpstoxSource(Source):
-    kind = "upstox"
+class LiveSource(Source):
+    """What every broker shares. Subclasses fetch chains and pick the feed."""
 
-    def __init__(self, client: UpstoxClient, master: InstrumentMaster):
+    kind = "live"
+    broker = "Broker"
+    vix_key = ""
+
+    def __init__(self, client, master: InstrumentMaster):
         self.client = client
         self.master = master
         self.lock = threading.Lock()
         self.snap: ChainSnapshot | None = None
         self.index: dict[str, tuple[int, int, str]] = {}
-        self.und = None
+        self.und: Underlying | None = None
         self.feed: MarketFeed | None = None
         self.last_tick = 0.0
         self.next_resync = 0.0
@@ -135,24 +143,37 @@ class UpstoxSource(Source):
         u = self.master.underlyings.get(und_id)
         return u.expiries() if u else []
 
+    # ------------------------------------------------------ broker hooks ----
+
+    def _load(self, und: Underlying, expiries: list[datetime]) -> tuple[float, list[ExpiryChain]]:
+        """Spot and one quoted chain per expiry."""
+        raise NotImplementedError
+
+    def _fetch(self, exp: datetime) -> tuple[float, ExpiryChain]:
+        """Fresh spot and chain for one expiry of the open underlying."""
+        raise NotImplementedError
+
+    def _spot_key(self) -> str:
+        return self.und.key
+
+    def _make_feed(self) -> MarketFeed:
+        raise NotImplementedError
+
+    def _subscriptions(self, opts: list[str], spot_key: str) -> dict[str, list[str]]:
+        raise NotImplementedError
+
     # ---------------------------------------------------------- loading ----
 
     def open(self, und_id: str, expiries: list[datetime]):
         und = self.master.underlyings[und_id]
-        chains, spot = [], float("nan")
-        for exp in expiries:
-            s, ch = self.client.option_chain(und.key, exp.date())
-            if ch.strikes.size:
-                ch.expiry = exp
-                chains.append(ch)
-                spot = s if np.isfinite(s) else spot
+        spot, chains = self._load(und, expiries)
+        chains = [c for c in chains if c.strikes.size]
         if not chains:
-            raise UpstoxError(f"Upstox returned no option quotes for {und.symbol}.")
-        snap = ChainSnapshot(underlying=und.symbol, underlying_key=und.key, spot=spot,
-                             timestamp=now_ist(), expiries=chains, lot_size=und.lot_size)
+            raise BrokerError(f"{self.broker} returned no option quotes for {und.symbol}.")
         with self.lock:
             self.und = und
-            self.snap = snap
+            self.snap = ChainSnapshot(underlying=und.symbol, underlying_key=self._spot_key(), spot=spot,
+                                      timestamp=now_ist(), expiries=chains, lot_size=und.lot_size)
             self._reindex()
         self.next_resync = time.monotonic() + RESYNC_STREAMING_S
         self._start_stream()
@@ -179,12 +200,12 @@ class UpstoxSource(Source):
 
     def _start_stream(self):
         if self.feed is None:
-            self.feed = MarketFeed(self.client.feed_url, self._on_ticks, self._on_feed_status)
+            self.feed = self._make_feed()
             self.feed.start()
         with self.lock:
             opts = self._stream_keys()
-            und_key = self.und.key
-        self.feed.set_subscriptions({"option_greeks": opts, "ltpc": [und_key]})
+            spot_key = self.snap.underlying_key
+        self.feed.set_subscriptions(self._subscriptions(opts, spot_key))
         self.subscribed_spot = self.snap.spot
 
     # ---------------------------------------------------------- updates ----
@@ -242,15 +263,14 @@ class UpstoxSource(Source):
             n = len(self.snap.expiries)
             ei = self.resync_i % n
             exp = self.snap.expiries[ei].expiry
-            key = self.und.key
         self.resync_i += 1
         try:
-            spot, fresh = self.client.option_chain(key, exp.date())
+            spot, fresh = self._fetch(exp)
         except TokenExpired:
-            self._status = ("expired", "Upstox session expired. Log in again to continue.")
+            self._status = ("expired", f"{self.broker} session expired. Log in again to continue.")
             self.next_resync = float("inf")
             return
-        except UpstoxError as exc:
+        except BrokerError as exc:
             self._status = ("polling", str(exc))
             return
         if not fresh.strikes.size:
@@ -281,11 +301,11 @@ class UpstoxSource(Source):
         try:
             ctx["closes"] = self.client.daily_closes(self.und.key, 60)
             if self.und.kind == "INDEX" and self.und.exchange == "NSE":
-                vix = self.client.daily_closes(INDIA_VIX_KEY, 380)
+                vix = self.client.daily_closes(self.vix_key, 380)
                 if vix:
                     closes = [c for _, c in vix][-252:]
                     ctx["vix"] = {"last": closes[-1], "closes": closes[:-1], "as_of": vix[-1][0]}
-        except UpstoxError as exc:
+        except BrokerError as exc:
             log.info("history unavailable: %s", exc)
         self._ctx, self._ctx_for = ctx, self.und.key
         return ctx
@@ -294,3 +314,102 @@ class UpstoxSource(Source):
         if self.feed:
             self.feed.stop()
             self.feed = None
+
+
+# --------------------------------------------------------------- upstox ----
+
+class UpstoxSource(LiveSource):
+    kind = "upstox"
+    broker = "Upstox"
+    vix_key = INDIA_VIX_KEY
+
+    def _load(self, und, expiries):
+        chains, spot = [], float("nan")
+        for exp in expiries:
+            s, ch = self.client.option_chain(und.key, exp.date())
+            if ch.strikes.size:
+                ch.expiry = exp
+                chains.append(ch)
+                spot = s if np.isfinite(s) else spot
+        return spot, chains
+
+    def _fetch(self, exp):
+        return self.client.option_chain(self.und.key, exp.date())
+
+    def _make_feed(self):
+        return MarketFeed(self.client.feed_url, self._on_ticks, self._on_feed_status)
+
+    def _subscriptions(self, opts, spot_key):
+        return {"option_greeks": opts, "ltpc": [spot_key]}
+
+
+# ----------------------------------------------------------------- kite ----
+
+class KiteSource(LiveSource):
+    """Zerodha has no option chain call: chains come from the instrument list, quotes from /quote."""
+
+    kind = "kite"
+    broker = "Zerodha"
+    vix_key = KITE_INDIA_VIX
+
+    def __init__(self, client: KiteClient, master: InstrumentMaster):
+        super().__init__(client, master)
+        self.symbols: dict[str, str] = {}      # instrument token -> "NFO:TRADINGSYMBOL"
+        self.spot_token: str | None = None
+
+    def _empty_chain(self, und: Underlying, exp: datetime) -> ExpiryChain:
+        opts = und.options_for(exp)
+        strikes = sorted({c.strike for c in opts})
+        pos = {k: i for i, k in enumerate(strikes)}
+        ch = ExpiryChain.empty(exp, strikes)
+        for c in opts:
+            (ch.call_keys if c.option_type == "CE" else ch.put_keys)[pos[c.strike]] = c.instrument_key
+            self.symbols[c.instrument_key] = c.symbol
+        fut = und.future_for(exp)
+        if fut:
+            ch.future_key = fut.instrument_key
+            self.symbols[fut.instrument_key] = fut.symbol
+        return ch
+
+    def _quote_chains(self, und: Underlying, chains: list[ExpiryChain]) -> float:
+        """Fill ``chains`` in place from batched quote calls; returns spot."""
+        wanted = [und.key]
+        for ch in chains:
+            wanted += [self.symbols[k] for k in ch.call_keys + ch.put_keys + [ch.future_key] if k]
+        quotes = self.client.quotes(wanted)
+        for ch in chains:
+            for side in ("call", "put"):
+                for i, key in enumerate(getattr(ch, f"{side}_keys")):
+                    q = quotes.get(self.symbols.get(key))
+                    if q:
+                        apply_quote(ch, side, i, q)
+            fq = quotes.get(self.symbols.get(ch.future_key))
+            if fq and fq.get("last_price"):
+                ch.future_price = float(fq["last_price"])
+        sq = quotes.get(und.key) or {}
+        if sq.get("instrument_token"):
+            self.spot_token = str(sq["instrument_token"])
+        if sq.get("last_price"):
+            return float(sq["last_price"])
+        # Spot index not listed under the expected symbol: the nearest future is the closest stand-in.
+        log.warning("no spot quote for %s, using the nearest future", und.key)
+        futs = [ch.future_price for ch in chains if ch.future_price]
+        return futs[0] if futs else float("nan")
+
+    def _load(self, und, expiries):
+        self.spot_token = None
+        chains = [self._empty_chain(und, exp) for exp in expiries]
+        return self._quote_chains(und, chains), chains
+
+    def _fetch(self, exp):
+        ch = self._empty_chain(self.und, exp)
+        return self._quote_chains(self.und, [ch]), ch
+
+    def _spot_key(self) -> str:
+        return self.spot_token or self.und.key
+
+    def _make_feed(self):
+        return KiteFeed(self.client.ws_url, self._on_ticks, self._on_feed_status)
+
+    def _subscriptions(self, opts, spot_key):
+        return {"full": opts + ([spot_key] if spot_key.isdigit() else [])}

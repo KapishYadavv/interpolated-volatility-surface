@@ -5,66 +5,24 @@ Docs: https://upstox.com/developer/api-documentation/
 
 from __future__ import annotations
 
-import threading
-import time
-from collections import deque
 from datetime import date, datetime, timedelta
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 import numpy as np
 import requests
 
 from ..core.chain import ExpiryChain
-from ..core.timeutil import IST, expiry_from_date
+from ..core.timeutil import expiry_from_date
+from .broker import BrokerError, RateLimiter, Session, TokenExpired, next_cutoff
 
 BASE = "https://api.upstox.com"
 AUTH_DIALOG = BASE + "/v2/login/authorization/dialog"
 TOKEN_URL = BASE + "/v2/login/authorization/token"
 TIMEOUT = 15
+CODE_PARAM = "code"        # query parameter carrying the login result on the redirect
 
 
-class UpstoxError(Exception):
-    def __init__(self, message: str, status: int | None = None, code: str | None = None):
-        super().__init__(message)
-        self.status = status
-        self.code = code
-
-
-class TokenExpired(UpstoxError):
-    pass
-
-
-class RateLimiter:
-    """Sliding-window limiter kept below Upstox's per-second/minute/30-minute caps."""
-
-    def __init__(self, limits=((1.0, 20), (60.0, 300), (1800.0, 1500))):
-        self.limits = limits
-        self.calls: deque[float] = deque()
-        self.lock = threading.Lock()
-
-    def wait_time(self, now: float | None = None) -> float:
-        now = time.monotonic() if now is None else now
-        longest = max(w for w, _ in self.limits)
-        while self.calls and now - self.calls[0] > longest:
-            self.calls.popleft()
-        wait = 0.0
-        for window, cap in self.limits:
-            recent = [t for t in self.calls if now - t < window]
-            if len(recent) >= cap:
-                wait = max(wait, window - (now - recent[-cap]))
-        return wait
-
-    def acquire(self):
-        while True:
-            with self.lock:
-                w = self.wait_time()
-                if w <= 0:
-                    self.calls.append(time.monotonic())
-                    return
-            time.sleep(min(w, 1.0))
-
-
-def _friendly_error(resp: requests.Response) -> UpstoxError:
+def _friendly_error(resp: requests.Response) -> BrokerError:
     code, msg = None, f"Upstox returned HTTP {resp.status_code}"
     try:
         errs = resp.json().get("errors") or []
@@ -76,8 +34,8 @@ def _friendly_error(resp: requests.Response) -> UpstoxError:
     if resp.status_code == 401:
         return TokenExpired("Your Upstox session has expired. Please log in again.", 401, code)
     if resp.status_code == 429:
-        return UpstoxError("Upstox rate limit reached. Updates will resume shortly.", 429, code)
-    return UpstoxError(msg, resp.status_code, code)
+        return BrokerError("Upstox rate limit reached. Updates will resume shortly.", 429, code)
+    return BrokerError(msg, resp.status_code, code)
 
 
 def exchange_code(code: str, api_key: str, api_secret: str, redirect_uri: str) -> dict:
@@ -90,22 +48,32 @@ def exchange_code(code: str, api_key: str, api_secret: str, redirect_uri: str) -
             "redirect_uri": redirect_uri, "grant_type": "authorization_code",
         })
     except requests.RequestException as exc:
-        raise UpstoxError(f"Could not reach Upstox: {exc}") from exc
+        raise BrokerError(f"Could not reach Upstox: {exc}") from exc
     if not resp.ok:
         raise _friendly_error(resp)
     data = resp.json()
     if "access_token" not in data:
         data = data.get("data", data)
     if "access_token" not in data:
-        raise UpstoxError("Upstox did not return an access token.")
+        raise BrokerError("Upstox did not return an access token.")
     return data
 
 
 def token_expiry(issued: datetime | None = None) -> datetime:
     """Upstox access tokens are valid until 03:30 IST the following morning."""
-    issued = (issued or datetime.now(IST)).astimezone(IST)
-    cutoff = issued.replace(hour=3, minute=30, second=0, microsecond=0)
-    return cutoff if issued < cutoff else cutoff + timedelta(days=1)
+    return next_cutoff(3, 30, issued)
+
+
+def login_url(api_key: str, redirect_uri: str, state: str) -> str:
+    return AUTH_DIALOG + "?" + urlencode({"response_type": "code", "client_id": api_key,
+                                          "redirect_uri": redirect_uri, "state": state})
+
+
+def create_session(code: str, api_key: str, api_secret: str, redirect_uri: str) -> Session:
+    data = exchange_code(code, api_key, api_secret, redirect_uri)
+    return Session(access_token=data["access_token"], user_id=data.get("user_id", ""),
+                   user_name=data.get("user_name", ""), email=data.get("email", ""),
+                   expires_at=token_expiry(), broker="upstox", api_key=api_key)
 
 
 class UpstoxClient:
@@ -120,12 +88,12 @@ class UpstoxClient:
         try:
             resp = self.session.get(BASE + path, params=params, timeout=TIMEOUT)
         except requests.RequestException as exc:
-            raise UpstoxError(f"Network error talking to Upstox: {exc}") from exc
+            raise BrokerError(f"Network error talking to Upstox: {exc}") from exc
         if not resp.ok:
             raise _friendly_error(resp)
         body = resp.json()
         if isinstance(body, dict) and body.get("status") == "error":
-            raise UpstoxError(str(body.get("errors")))
+            raise BrokerError(str(body.get("errors")))
         return body.get("data") if isinstance(body, dict) and "data" in body else body
 
     # ------------------------------------------------------------ calls ----
@@ -164,7 +132,7 @@ class UpstoxClient:
         data = self.get("/v3/feed/market-data-feed/authorize") or {}
         url = data.get("authorized_redirect_uri") or data.get("authorizedRedirectUri")
         if not url:
-            raise UpstoxError("Upstox did not return a market data feed address.")
+            raise BrokerError("Upstox did not return a market data feed address.")
         return url
 
 

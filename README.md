@@ -1,6 +1,6 @@
 # IV Surface Studio
 
-Live implied volatility surfaces for NSE and BSE F&O, using your own Upstox account.
+Live implied volatility surfaces for NSE and BSE F&O, using your own Upstox or Zerodha (Kite Connect) account.
 Pick any F&O index or stock and the app builds the full volatility surface from the
 option chain and keeps it updated while the market is open. It runs on Windows as a
 single `.exe` with nothing else to install.
@@ -47,11 +47,14 @@ program unpacks; later starts are quicker.
 This appears once. Click **I understand** to continue. **Read full disclaimer** shows the
 complete text from [disclaimer.md](disclaimer.md).
 
-### 3. Connecting your Upstox account
+### 3. Connecting your broker account
 
 <img src="Assets/screenshots/connect.png" width="480" alt="Connect dialog">
 
-You need an Upstox API app. This is a one-time setup and involves no coding.
+Choose your broker in the **Broker** box at the top of the dialog. Either way you need an
+API app from the broker. This is a one-time setup and involves no coding.
+
+#### Upstox
 
 1. In the app, click **Open page**. It opens the Upstox developer apps page
    (`account.upstox.com/developer/apps`). Log in with your Upstox account.
@@ -61,9 +64,26 @@ You need an Upstox API app. This is a one-time setup and involves no coding.
 4. Click **Log in with Upstox**. Your browser opens the normal Upstox login page. After
    you log in, the browser shows "Login complete" and the app continues by itself.
 
-Upstox sessions end every day at 3:30 AM, so you log in once per day. With
-**Remember on this computer** ticked, you only re-enter the key and secret if you change
-them.
+Upstox sessions end every day at 3:30 AM.
+
+#### Zerodha (Kite Connect)
+
+Live quotes need Zerodha's paid Kite Connect plan. The free Personal plan does not
+include market data, and the app shows a message saying so if your app is on it.
+
+1. Select **Zerodha (Kite Connect)** and click **Open page**. It opens the Kite Connect
+   developer console (`developers.kite.trade/apps`). Sign in and create a new app.
+2. For **Redirect URL**, enter exactly `http://127.0.0.1:5055/callback` (use the
+   **Copy** button in the app).
+3. Open the app to see its **API Key** and **API Secret**. Paste both into the app.
+4. Click **Log in with Zerodha**. Your browser opens the normal Kite login page. After
+   you log in, the browser shows "Login complete" and the app continues by itself.
+
+Zerodha sessions end every day at 6:00 AM.
+
+With either broker you log in once per day. With **Remember on this computer** ticked,
+you only re-enter the key and secret if you change them, and the app opens your broker's
+login page as soon as it starts.
 
 No account yet? Click **Try with demo data** to explore the app with synthetic prices.
 
@@ -81,7 +101,7 @@ No account yet? Click **Try with demo data** to explore the app with synthetic p
 
 The status bar shows where the numbers come from:
 
-- **LIVE**: quotes stream from Upstox's market data feed. The surface recalculates every second.
+- **LIVE**: quotes stream from your broker's market data feed (Upstox Market Data Feed or Kite Ticker). The surface recalculates every second.
 - **POLLING**: the live feed is unavailable, so the app refreshes the option chain every few seconds.
 - **DEMO**: synthetic prices.
 
@@ -90,12 +110,12 @@ prices and shows a notice saying so.
 
 ### About IV percentile
 
-Upstox does not publish historical implied volatility. The app records the 30-day ATM IV
+Neither Upstox nor Zerodha publishes historical implied volatility. The app records the 30-day ATM IV
 and skew for each underlying once a day while it is running, and percentiles are
 calculated from that record. Until five sessions are recorded the panel shows
 "Building history"; the window is shown next to each value (for example
 "42 sessions recorded", or "1 year" once a full year exists). The India VIX percentile
-uses a year of daily closes from Upstox and is available immediately.
+uses a year of daily closes from your broker and is available immediately.
 
 ## Your data and privacy
 
@@ -103,17 +123,18 @@ uses a year of daily closes from Upstox and is available immediately.
 - Your API key, API secret and daily login token are stored in
   `%APPDATA%\IVSurfaceStudio`. The secret and token are encrypted with Windows' built-in
   protection for your user account, so the file cannot be read from another account or PC.
-- The key and secret are sent only to Upstox, to log you in. Market data requests go only
-  to Upstox.
+- The key and secret are sent only to your broker (Upstox or Zerodha), to log you in.
+  Market data requests go only to that broker.
 - **Settings > Forget saved login** deletes the stored credentials.
 
 ## Troubleshooting
 
 | Problem | Fix |
 |---|---|
-| "Port 5055 is in use" | Change the port in the redirect URL in both the app and your Upstox app, for example `http://127.0.0.1:5056/callback`. |
-| Upstox login page shows a redirect error | The redirect URL in your Upstox app must match the app's exactly, including `/callback`. |
-| "Your Upstox session has ended" | Sessions expire at 3:30 AM. Log in again. |
+| "Port 5055 is in use" | Change the port in the redirect URL in both the app and your broker's API app, for example `http://127.0.0.1:5056/callback`. |
+| Broker login page shows a redirect error | The redirect URL in your Upstox or Kite Connect app must match the app's exactly, including `/callback`. |
+| "Your session has ended" | Upstox sessions expire at 3:30 AM, Zerodha sessions at 6:00 AM. Log in again. |
+| "Zerodha refused market data for this app" | Your Kite Connect app is on the free Personal plan. Live quotes need the paid Kite Connect plan. |
 | A stock shows few points or no surface | Illiquid contracts may not have enough two-sided quotes. Try fewer, nearer expiries. |
 | Status stays on POLLING | The live feed could not connect; the app keeps working on refreshes. Check your firewall allows the app. |
 
@@ -146,7 +167,7 @@ self-test it and attach it to a release.
 
 1. Delta-based strike axis
 2. Surface comparison: save snapshots and compare two times of day
-3. Multiple broker support: Zerodha (Kite), Dhan, Groww & more.  
+3. Multiple broker support: Dhan, Groww & more (Upstox and Zerodha are supported).  
 4. Crypto options support
 
 ## Contributing
@@ -160,6 +181,6 @@ author is not SEBI registered. Market data and calculated values may be delayed 
 inaccurate. You are responsible for your own trading decisions. See
 [disclaimer.md](disclaimer.md) for the full text.
 
-This project is independent and not affiliated with Upstox, NSE or BSE.
+This project is independent and not affiliated with Upstox, Zerodha, NSE or BSE.
 
 Licensed under the [MIT License](LICENSE).

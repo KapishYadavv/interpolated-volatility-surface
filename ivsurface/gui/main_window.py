@@ -14,8 +14,8 @@ from PySide6.QtWidgets import (QComboBox, QCompleter, QFileDialog, QHBoxLayout, 
 from .. import APP_NAME
 from ..core.surface import SurfaceConfig
 from ..core.timeutil import now_ist
+from ..data.broker import BROKERS, Session, broker_info
 from ..data.settings import Preferences, SecretStore
-from ..data.upstox_auth import Session
 from . import theme
 from .charts import X_AXES, SmileChart, Surface3D, TermChart
 from .dialogs import AboutDialog, ConnectDialog, FullDisclaimerDialog, SettingsDialog
@@ -26,12 +26,12 @@ STATE_COLORS = {"live": theme.UP, "polling": theme.WARN, "demo": theme.MUTED, "c
                 "error": theme.DOWN, "expired": theme.DOWN, "idle": theme.FAINT}
 STATE_TEXT = {"live": "LIVE", "polling": "POLLING", "demo": "DEMO", "connecting": "CONNECTING",
               "error": "ERROR", "expired": "LOGGED OUT", "idle": "NOT CONNECTED"}
-SETUP_GUIDE = "https://github.com/KapishYadavv/interpolated-volatility-surface#connecting-your-upstox-account"
+SETUP_GUIDE = "https://github.com/KapishYadavv/interpolated-volatility-surface#connecting-your-broker-account"
 
 
 class MainWindow(QMainWindow):
     req_demo = Signal()
-    req_upstox = Signal(str)
+    req_broker = Signal(object)       # Session
     req_expiries = Signal(str)
     req_open = Signal(str, list)
     req_config = Signal(object)
@@ -44,7 +44,7 @@ class MainWindow(QMainWindow):
         self.prefs, self.secrets = prefs, secrets
         self.kind = None
         self.session: Session | None = None
-        self.acct_name: str | None = None   # None unless an Upstox account is connected
+        self.acct_name: str | None = None   # None unless a broker account is connected
         self.wipe_requested = False
         self.payload: Payload | None = None
         self.current_und: str | None = None
@@ -74,7 +74,7 @@ class MainWindow(QMainWindow):
         f.addSeparator()
         f.addAction("Exit", self.close)
         a = mb.addMenu("&Account")
-        a.addAction("Connect Upstox account...", lambda: self.prompt_login())
+        a.addAction("Connect broker account...", lambda: self.prompt_login())
         a.addAction("Use demo data", self.use_demo)
         a.addSeparator()
         a.addAction("Log out", self.logout)
@@ -90,10 +90,11 @@ class MainWindow(QMainWindow):
         self.act_hide_name = v.addAction("Hide account name")
         self.act_hide_name.setCheckable(True)
         self.act_hide_name.setChecked(self.prefs.hide_account_name)
-        self.act_hide_name.setToolTip("Show only \"Upstox connected\", e.g. for screenshots and screen sharing.")
+        self.act_hide_name.setToolTip("Show only the broker, e.g. \"Zerodha connected\", for screenshots and "
+                                      "screen sharing.")
         self.act_hide_name.toggled.connect(self.set_hide_account)
         h = mb.addMenu("&Help")
-        h.addAction("Upstox setup guide", lambda: QDesktopServices.openUrl(QUrl(SETUP_GUIDE)))
+        h.addAction("Broker setup guide", lambda: QDesktopServices.openUrl(QUrl(SETUP_GUIDE)))
         h.addAction("Full disclaimer", lambda: FullDisclaimerDialog(self).exec())
         h.addAction(f"About {APP_NAME}", lambda: AboutDialog(self).exec())
 
@@ -139,7 +140,7 @@ class MainWindow(QMainWindow):
         self.acct_lbl = QLabel("Not connected")
         self.acct_lbl.setObjectName("Muted")
         h.addWidget(self.acct_lbl)
-        self.connect_btn = QPushButton("Connect Upstox")
+        self.connect_btn = QPushButton("Connect account")
         self.connect_btn.setObjectName("Primary")
         self.connect_btn.clicked.connect(lambda: self.prompt_login())
         h.addWidget(self.connect_btn)
@@ -196,7 +197,7 @@ class MainWindow(QMainWindow):
         sb.addWidget(self.state_lbl)
         sb.addWidget(self.msg_lbl, 1)
         sb.addPermanentWidget(self.time_lbl)
-        self.set_state("idle", "Connect your Upstox account or try the demo data.")
+        self.set_state("idle", "Connect your Upstox or Zerodha account, or try the demo data.")
 
     def _start_worker(self):
         self.thread_ = QThread(self)
@@ -204,7 +205,7 @@ class MainWindow(QMainWindow):
         self.worker.moveToThread(self.thread_)
         self.thread_.started.connect(self.worker.start)
         self.req_demo.connect(self.worker.init_demo)
-        self.req_upstox.connect(self.worker.init_upstox)
+        self.req_broker.connect(self.worker.init_broker)
         self.req_expiries.connect(self.worker.list_expiries)
         self.req_open.connect(self.worker.open)
         self.req_config.connect(self.worker.set_config)
@@ -250,7 +251,7 @@ class MainWindow(QMainWindow):
         if sess and sess.valid:
             self.connect_session(sess)
         else:
-            # API details saved: go straight to the Upstox login page (the daily 3:30 AM expiry).
+            # API details saved: go straight to the broker's login page (logins end every morning).
             QTimer.singleShot(150, lambda: self.prompt_login(quick=True, auto=True))
 
     def prompt_login(self, message: str = "", quick: bool = False, auto: bool = False):
@@ -267,9 +268,14 @@ class MainWindow(QMainWindow):
             self.raise_()
             self.activateWindow()
 
+    def _broker_name(self) -> str:
+        return broker_info(self.session.broker if self.session else self.prefs.broker).name
+
     def _set_account(self, name: str):
         self.acct_name = name
-        self.acct_lbl.setText(f"Upstox: {name}" if name and not self.prefs.hide_account_name else "Upstox connected")
+        broker = self._broker_name()
+        self.acct_lbl.setText(f"{broker}: {name}" if name and not self.prefs.hide_account_name
+                              else f"{broker} connected")
 
     def set_hide_account(self, hide: bool):
         self.prefs.hide_account_name = hide
@@ -285,8 +291,8 @@ class MainWindow(QMainWindow):
         self.connect_btn.style().unpolish(self.connect_btn)
         self.connect_btn.style().polish(self.connect_btn)
         self.show_banner("")
-        self.set_state("connecting", "Connecting to Upstox...")
-        self.req_upstox.emit(sess.access_token)
+        self.set_state("connecting", f"Connecting to {self._broker_name()}...")
+        self.req_broker.emit(sess)
 
     def use_demo(self):
         self.acct_name = None
@@ -299,7 +305,7 @@ class MainWindow(QMainWindow):
         self.session = None
         self.acct_name = None
         self.acct_lbl.setText("Not connected")
-        self.connect_btn.setText("Connect Upstox")
+        self.connect_btn.setText("Connect account")
         self.prompt_login()
 
     def _on_failed(self, msg: str):
@@ -308,9 +314,10 @@ class MainWindow(QMainWindow):
 
     def _on_expired(self):
         self.secrets.set(session=None)
-        self.set_state("expired", "Upstox session ended.")
-        self.prompt_login("Your Upstox session has ended. Upstox sessions expire every day at 3:30 AM. "
-                          "Log in again to continue.", quick=True)
+        info = broker_info(self.session.broker if self.session else self.prefs.broker)
+        self.set_state("expired", f"{info.name} session ended.")
+        self.prompt_login(f"Your {info.name} session has ended. {info.name} sessions expire every day at "
+                          f"{info.session_end}. Log in again to continue.", quick=True)
 
     # -------------------------------------------------------- selection ----
 
@@ -321,13 +328,13 @@ class MainWindow(QMainWindow):
         self.und_box.clear()
         for uid, label in unds:
             self.und_box.addItem(label, uid)
-        want = self.prefs.last_underlying if kind == "upstox" else None
+        want = self.prefs.last_underlying if kind in BROKERS else None
         idx = self.und_box.findData(want) if want else 0
         self.und_box.setCurrentIndex(max(0, idx))
         self.und_box.blockSignals(False)
         if kind == "demo":
             self.show_banner("Demo mode: prices are synthetic and do not reflect the market. "
-                             "Connect your Upstox account for real data.")
+                             "Connect your Upstox or Zerodha account for real data.")
         else:
             self.show_banner("")
         self._und_activated(self.und_box.currentIndex())
@@ -337,7 +344,7 @@ class MainWindow(QMainWindow):
         if uid is None:
             return
         self.current_und = uid
-        if self.kind == "upstox":
+        if self.kind in BROKERS:
             self.prefs.last_underlying = uid
         self.surface.set_placeholder(f"Loading {uid}...")
         self.req_expiries.emit(uid)
@@ -405,7 +412,7 @@ class MainWindow(QMainWindow):
         self.set_state(p.state, p.message)
         ts = p.snapshot.timestamp.astimezone(now_ist().tzinfo)
         self.time_lbl.setText(f"Data {ts:%H:%M:%S} IST   ·   calc {p.compute_ms:.0f} ms")
-        if self.kind == "upstox":
+        if self.kind in BROKERS:
             if p.two_sided_share < 0.2:
                 self.show_banner("Most options have no live bid/ask right now (market closed or illiquid contract). "
                                  "Values use last traded prices and may be stale.")

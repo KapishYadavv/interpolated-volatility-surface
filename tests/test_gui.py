@@ -86,12 +86,12 @@ def test_demo_end_to_end(qapp, tmp_path, monkeypatch):
 
 def test_quick_login_opens_browser_straight_away(qapp, tmp_path, monkeypatch):
     monkeypatch.setenv("APPDATA", str(tmp_path))
-    from ivsurface.data import upstox_auth
+    from ivsurface.data import login
     from ivsurface.data.settings import Preferences, SecretStore
     from ivsurface.gui.dialogs import ConnectDialog
 
     opened = []
-    monkeypatch.setattr(upstox_auth.webbrowser, "open", opened.append)
+    monkeypatch.setattr(login.webbrowser, "open", opened.append)
     prefs = Preferences(disclaimer_accepted=1, api_key="KEY", redirect_uri="http://127.0.0.1:5079/callback")
     secrets = SecretStore(tmp_path / "s.bin")
     secrets.set(api_secret="SECRET", last_user="Test User")
@@ -133,5 +133,58 @@ def test_hide_account_name(qapp, tmp_path, monkeypatch):
         win.use_demo()
         win.act_hide_name.setChecked(True)
         assert win.acct_lbl.text() == "Demo data"
+    finally:
+        win.close()
+
+
+def test_connect_dialog_switches_broker(qapp, tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    from ivsurface.data import login
+    from ivsurface.data.settings import Preferences, SecretStore
+    from ivsurface.gui.dialogs import ConnectDialog
+
+    opened = []
+    monkeypatch.setattr(login.webbrowser, "open", opened.append)
+    prefs = Preferences(disclaimer_accepted=1, api_key="UPKEY", kite_api_key="KITEKEY",
+                        redirect_uri="http://127.0.0.1:5081/callback")
+    secrets = SecretStore(tmp_path / "s.bin")
+    secrets.set(api_secret="UPSECRET", kite_api_secret="KITESECRET")
+
+    dlg = ConnectDialog(prefs, secrets)
+    try:
+        assert dlg.login_btn.text() == "Log in with Upstox" and dlg.api_key.text() == "UPKEY"
+        assert not dlg.note_lbl.isVisibleTo(dlg)
+        dlg.broker_box.setCurrentIndex(dlg.broker_box.findData("kite"))
+        assert dlg.broker == "kite" and dlg.login_btn.text() == "Log in with Zerodha"
+        assert dlg.api_key.text() == "KITEKEY" and dlg.api_secret.text() == "KITESECRET"
+        assert dlg.note_lbl.isVisibleTo(dlg) and "Kite Connect plan" in dlg.note_lbl.text()
+        dlg.login_btn.click()
+        assert "kite.zerodha.com" in opened[0] and "api_key=KITEKEY" in opened[0]
+        assert not dlg.broker_box.isEnabled()
+    finally:
+        dlg.reject()
+
+    prefs.broker = "kite"
+    quick = ConnectDialog(prefs, secrets, quick=True)
+    assert quick.quick and quick.windowTitle() == "Log in to Zerodha" and "6:00 AM" in quick.quick_lbl.text()
+    quick.reject()
+
+
+def test_account_label_names_the_broker(qapp, tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    from datetime import datetime
+
+    from ivsurface.core.timeutil import IST
+    from ivsurface.data.broker import Session
+    from ivsurface.data.settings import Preferences, SecretStore
+    from ivsurface.gui.main_window import MainWindow
+
+    win = MainWindow(Preferences(disclaimer_accepted=1), SecretStore(tmp_path / "s.bin"))
+    try:
+        win.req_broker.disconnect()     # no network: only the label is under test
+        win.connect_session(Session("t", "AB1", "Kite User", "", datetime(2030, 1, 1, tzinfo=IST), "kite", "K"))
+        assert win.acct_lbl.text() == "Zerodha: Kite User"
+        win.act_hide_name.setChecked(True)
+        assert win.acct_lbl.text() == "Zerodha connected"
     finally:
         win.close()

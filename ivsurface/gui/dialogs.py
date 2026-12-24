@@ -1,4 +1,4 @@
-"""First-launch notice, Upstox connection, settings and about dialogs."""
+"""First-launch notice, broker connection, settings and about dialogs."""
 
 from __future__ import annotations
 
@@ -14,17 +14,17 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QF
 from .. import APP_NAME, __version__
 from ..resources import read_text
 from ..data.settings import DEFAULT_REDIRECT, DISCLAIMER_VERSION, Preferences, SecretStore, app_dir
-from ..data.upstox_api import UpstoxError
-from ..data.upstox_auth import LoginFlow, Session, validate_redirect
+from ..data.broker import BrokerError, Session, broker_info
+from ..data.login import LoginFlow, validate_redirect
 
-DEVELOPER_APPS_URL = "https://account.upstox.com/developer/apps"
 LF, CRLF = chr(10), chr(13) + chr(10)
 
 DISCLAIMER = (
     "This tool is for analytics and education only. It is not investment advice, and the author is not "
     "SEBI registered.\n\n"
     "Market data and calculated values may be delayed or inaccurate.\n\n"
-    "Your API keys stay on this computer and are never sent anywhere except to Upstox to log you in.\n\n"
+    "Your API keys stay on this computer and are never sent anywhere except to your broker (Upstox or "
+    "Zerodha) to log you in.\n\n"
     "You are responsible for your own trading decisions."
 )
 
@@ -124,15 +124,16 @@ class _LoginRunner(QObject):
         threading.Thread(target=target, daemon=True).start()
 
 
-def has_saved_login(prefs: Preferences, secrets: SecretStore) -> bool:
-    return bool(prefs.api_key and secrets.get("api_secret"))
+def has_saved_login(prefs: Preferences, secrets: SecretStore, broker: str | None = None) -> bool:
+    info = broker_info(broker or prefs.broker)
+    return bool(getattr(prefs, info.key_pref) and secrets.get(info.secret_name))
 
 
 class ConnectDialog(QDialog):
-    """Collects API key/secret and runs the browser login. Result: session or demo.
+    """Picks the broker, collects API key/secret and runs the browser login. Result: session or demo.
 
     ``quick`` (when the API details are already saved) shows only the login step;
-    ``auto`` also opens the Upstox login page straight away.
+    ``auto`` also opens the broker's login page straight away.
     """
 
     def __init__(self, prefs: Preferences, secrets: SecretStore, parent=None, message: str = "",
@@ -142,8 +143,8 @@ class ConnectDialog(QDialog):
         self.session: Session | None = None
         self.use_demo = False
         self.flow: LoginFlow | None = None
+        self.broker = broker_info(prefs.broker).id
         self.quick = quick and has_saved_login(prefs, secrets)
-        self.setWindowTitle("Log in to Upstox" if self.quick else "Connect Upstox account")
         self.setMinimumWidth(540)
         self.setWindowFlag(Qt.WindowType.WindowContextHelpButtonHint, False)
 
@@ -151,52 +152,64 @@ class ConnectDialog(QDialog):
         lay.setContentsMargins(24, 20, 24, 18)
         lay.setSpacing(12)
         lay.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)   # grow with wrapped status text
-        lay.addWidget(_title("Log in to Upstox" if self.quick else "Connect your Upstox account"))
+        self.title_lbl = _title("")
+        lay.addWidget(self.title_lbl)
         if message:
             warn = QLabel(message)
             warn.setObjectName("Banner")
             warn.setWordWrap(True)
             lay.addWidget(warn)
-        if self.quick:
-            last = secrets.get("last_user", "")
-            who = f" Account: {last}." if last and not prefs.hide_account_name else ""
-            lay.addWidget(_muted("Your API details are saved. Upstox logins end every day at 3:30 AM, so Upstox "
-                                 "asks you to log in once each morning." + who))
+        self.quick_lbl = _muted("")
+        self.quick_lbl.setVisible(self.quick)
+        lay.addWidget(self.quick_lbl)
 
         self.details = QWidget()
         dl = QVBoxLayout(self.details)
         dl.setContentsMargins(0, 0, 0, 0)
         dl.setSpacing(12)
-        dl.addWidget(_muted("You need an Upstox API app (no coding involved). This is a one-time setup and takes about two minutes."))
+        pick = QHBoxLayout()
+        pick.addWidget(QLabel("Broker"))
+        self.broker_box = QComboBox()
+        self.broker_box.addItem("Upstox", "upstox")
+        self.broker_box.addItem("Zerodha (Kite Connect)", "kite")
+        self.broker_box.setCurrentIndex(max(0, self.broker_box.findData(self.broker)))
+        self.broker_box.currentIndexChanged.connect(lambda _: self._set_broker(self.broker_box.currentData()))
+        pick.addWidget(self.broker_box)
+        pick.addStretch(1)
+        dl.addLayout(pick)
+        self.intro_lbl = _muted("")
+        dl.addWidget(self.intro_lbl)
 
         steps = QGroupBox("One-time setup")
         sl = QVBoxLayout(steps)
         sl.setSpacing(8)
         r1 = QHBoxLayout()
-        r1.addWidget(QLabel("1.  Open the Upstox developer page and create a new app."))
+        self.step1_lbl = QLabel("")
+        r1.addWidget(self.step1_lbl)
         r1.addStretch(1)
         open_btn = QPushButton("Open page")
-        open_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(DEVELOPER_APPS_URL)))
+        open_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(broker_info(self.broker).developer_url)))
         r1.addWidget(open_btn)
         sl.addLayout(r1)
         sl.addWidget(QLabel("2.  When asked for a Redirect URL, enter exactly:"))
         r2 = QHBoxLayout()
         r2.setContentsMargins(22, 0, 0, 0)
         self.redirect = QLineEdit(prefs.redirect_uri or DEFAULT_REDIRECT)
-        self.redirect.setToolTip("Must match the Redirect URL saved in your Upstox app. Change only if port 5055 is busy.")
         r2.addWidget(self.redirect, 1)
         copy_btn = QPushButton("Copy")
         copy_btn.clicked.connect(lambda: QGuiApplication.clipboard().setText(self.redirect.text().strip()))
         r2.addWidget(copy_btn)
         sl.addLayout(r2)
         sl.addWidget(QLabel("3.  Copy the app's API Key and API Secret into the boxes below."))
+        self.note_lbl = _muted("")
+        sl.addWidget(self.note_lbl)
         dl.addWidget(steps)
 
         form = QFormLayout()
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
-        self.api_key = QLineEdit(prefs.api_key)
+        self.api_key = QLineEdit()
         self.api_key.setPlaceholderText("API Key")
-        self.api_secret = QLineEdit(secrets.get("api_secret", ""))
+        self.api_secret = QLineEdit()
         self.api_secret.setPlaceholderText("API Secret")
         self.api_secret.setEchoMode(QLineEdit.EchoMode.Password)
         form.addRow("API Key", self.api_key)
@@ -230,17 +243,42 @@ class ConnectDialog(QDialog):
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.clicked.connect(self._cancel)
         buttons.addWidget(self.cancel_btn)
-        self.login_btn = QPushButton("Log in with Upstox")
+        self.login_btn = QPushButton("")
         self.login_btn.setObjectName("Primary")
         self.login_btn.setDefault(True)
         self.login_btn.clicked.connect(self._login)
         buttons.addWidget(self.login_btn)
         lay.addLayout(buttons)
+        self._set_broker(self.broker)
 
         self.runner = _LoginRunner()
         self.runner.finished.connect(self._done)
         if self.quick and auto:
             QTimer.singleShot(0, self._login)
+
+    def _set_broker(self, broker: str):
+        """Point every broker-specific label and field at ``broker``."""
+        info = broker_info(broker)
+        self.broker = info.id
+        name = info.name
+        title = f"Log in to {name}" if self.quick else f"Connect your {name} account"
+        self.setWindowTitle(title)
+        self.title_lbl.setText(title)
+        last = self.secrets.get("last_user", "")
+        who = f" Account: {last}." if last and not self.prefs.hide_account_name else ""
+        self.quick_lbl.setText(f"Your API details are saved. {name} logins end every day at {info.session_end}, "
+                               f"so {name} asks you to log in once each morning." + who)
+        self.intro_lbl.setText(f"You need a {name} API app (no coding involved). This is a one-time setup and "
+                               "takes about two minutes.")
+        self.step1_lbl.setText(f"1.  Open the {name} developer page and create a new app.")
+        self.note_lbl.setText(info.note)
+        self.note_lbl.setVisible(bool(info.note))
+        self.redirect.setToolTip(f"Must match the Redirect URL saved in your {name} app. "
+                                 "Change only if port 5055 is busy.")
+        self.api_key.setText(getattr(self.prefs, info.key_pref))
+        self.api_secret.setText(self.secrets.get(info.secret_name, ""))
+        self.login_btn.setText(f"Log in with {name}")
+        self.status.setText("")
 
     def _show_details(self):
         self.details.show()
@@ -248,9 +286,9 @@ class ConnectDialog(QDialog):
         self.adjustSize()
 
     def _set_busy(self, busy: bool, text: str = ""):
-        for w in (self.api_key, self.api_secret, self.redirect):
+        for w in (self.api_key, self.api_secret, self.redirect, self.broker_box):
             w.setEnabled(not busy)
-        self.login_btn.setText("Open login page again" if busy else "Log in with Upstox")
+        self.login_btn.setText("Open login page again" if busy else f"Log in with {broker_info(self.broker).name}")
         self.status.setText(text)
 
     def _login(self):
@@ -263,14 +301,14 @@ class ConnectDialog(QDialog):
             return
         try:
             validate_redirect(uri)
-            self.flow = LoginFlow(key, secret, uri)
+            self.flow = LoginFlow(self.broker, key, secret, uri)
             self.flow.start()
-        except UpstoxError as exc:
+        except BrokerError as exc:
             self.status.setText(str(exc))
             return
-        self._set_busy(True, "Your browser has opened the Upstox login page. Finish logging in there; "
-                             "this window will continue automatically. Closed the tab by mistake? "
-                             "Click Open login page again.")
+        self._set_busy(True, f"Your browser has opened the {broker_info(self.broker).name} login page. Finish "
+                             "logging in there; this window will continue automatically. Closed the tab by "
+                             "mistake? Click Open login page again.")
         self.runner.run(self.flow)
 
     def _done(self, flow, result):
@@ -278,14 +316,16 @@ class ConnectDialog(QDialog):
             return
         self.flow = None
         if isinstance(result, Session):
-            self.prefs.api_key = self.api_key.text().strip()
+            info = broker_info(self.broker)
+            self.prefs.broker = info.id
+            setattr(self.prefs, info.key_pref, self.api_key.text().strip())
             self.prefs.redirect_uri = self.redirect.text().strip()
             self.prefs.save()
             if self.remember.isChecked():
-                self.secrets.set(api_secret=self.api_secret.text().strip(), session=result.to_dict(),
+                self.secrets.set(**{info.secret_name: self.api_secret.text().strip()}, session=result.to_dict(),
                                  last_user=result.user_name or None)
             else:
-                self.secrets.set(api_secret=None, session=None, last_user=None)
+                self.secrets.set(**{info.secret_name: None}, session=None, last_user=None)
             self.session = result
             self.accept()
             return
@@ -354,7 +394,7 @@ class SettingsDialog(QDialog):
         av = QVBoxLayout(acct)
         h = QHBoxLayout()
         forget = QPushButton("Forget saved login")
-        forget.setToolTip("Removes the saved API key, API secret and Upstox login. Settings and history stay.")
+        forget.setToolTip("Removes the saved API keys, API secrets and broker login. Settings and history stay.")
         forget.clicked.connect(self._forget)
         h.addWidget(forget)
         wipe = QPushButton("Delete all saved data...")
@@ -384,17 +424,17 @@ class SettingsDialog(QDialog):
 
     def _forget(self):
         self.secrets.clear()
-        self.prefs.api_key = ""
+        self.prefs.api_key = self.prefs.kite_api_key = ""
         self.prefs.save()
         QMessageBox.information(self, "Settings", "Saved login removed. You will be asked to log in next time.")
 
     def _delete_all(self):
         text = ("This removes everything IV Surface Studio has saved on this computer:\n\n"
-                "•  API key, API secret and Upstox login\n"
+                "•  API keys, API secrets and broker logins (Upstox and Zerodha)\n"
                 "•  Settings and window layout\n"
                 "•  The IV history recorded on this computer (used for percentiles and averages; "
                 "it cannot be downloaded again)\n"
-                "•  The cached instrument list and the log file\n\n"
+                "•  The cached instrument lists and the log file\n\n"
                 "The app closes afterwards. Files you exported (CSV, PNG) are not touched.")
         answer = QMessageBox.warning(self, "Delete all saved data", text,
                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
@@ -424,8 +464,9 @@ class AboutDialog(QDialog):
         lay.setContentsMargins(24, 20, 24, 18)
         lay.addWidget(_title(f"{APP_NAME} {__version__}"))
         lay.addWidget(_muted(
-            "Implied volatility surfaces for NSE and BSE F&O. Quotes come from your own Upstox account "
-            "through the Upstox API. This project is independent and not affiliated with Upstox."))
+            "Implied volatility surfaces for NSE and BSE F&O. Quotes come from your own Upstox or Zerodha "
+            "account through the Upstox API or Kite Connect. This project is independent and not affiliated "
+            "with Upstox or Zerodha."))
         lay.addWidget(_muted(
             "Method: Black-76 implied volatility on out-of-the-money options, forwards from put-call parity, "
             "an SVI smile per expiry, and linear interpolation in total variance between expiries. "

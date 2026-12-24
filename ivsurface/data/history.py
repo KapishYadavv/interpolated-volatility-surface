@@ -1,6 +1,6 @@
 """Daily history of constant-maturity metrics, recorded locally while the app runs.
 
-Upstox does not publish historical implied volatility, so percentiles and
+Neither broker publishes historical implied volatility, so percentiles and
 averages are computed from what this PC has recorded (one row per underlying
 per day, overwritten through the session so the last reading of the day wins).
 """

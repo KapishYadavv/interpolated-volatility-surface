@@ -1,4 +1,8 @@
-"""Upstox Market Data Feed V3 (websocket, protobuf) with automatic reconnects."""
+"""Upstox Market Data Feed V3 (websocket, protobuf) with automatic reconnects.
+
+``MarketFeed`` also carries the reconnect and subscription logic for other
+brokers' feeds (see ``kite_feed``), which override only the protocol hooks.
+"""
 
 from __future__ import annotations
 
@@ -68,7 +72,7 @@ def build_request(method: str, keys: list[str], mode: str | None = None) -> byte
 
 
 class MarketFeed:
-    """Keeps one websocket open and the requested keys subscribed.
+    """Keeps one websocket open and the requested keys subscribed (Upstox V3 protocol).
 
     ``url_provider`` returns a fresh authorised wss:// URL (each is single-use).
     Callbacks run on the feed thread.
@@ -87,6 +91,7 @@ class MarketFeed:
         self.connected = False
         self.thread: threading.Thread | None = None
         self.fatal = False
+        self.name = "upstox"
 
     # ------------------------------------------------------ subscriptions ----
 
@@ -99,6 +104,19 @@ class MarketFeed:
         if self.ws is not None and self.connected:
             self.ws.send(payload, opcode=websocket.ABNF.OPCODE_BINARY)
 
+    # Protocol hooks, overridden by other brokers' feeds.
+    def _subscribe(self, keys: list[str], mode: str):
+        self._send(build_request("sub", keys, mode))
+
+    def _unsubscribe(self, keys: list[str]):
+        self._send(build_request("unsub", keys))
+
+    def decode(self, message: bytes) -> dict[str, Tick]:
+        return decode(message)
+
+    def on_text(self, message: str):
+        pass
+
     def _sync(self):
         if not self.connected:
             return
@@ -107,14 +125,14 @@ class MarketFeed:
         drop = [k for k in sent if k not in want]
         try:
             for i in range(0, len(drop), BATCH):
-                self._send(build_request("unsub", drop[i:i + BATCH]))
+                self._unsubscribe(drop[i:i + BATCH])
             by_mode: dict[str, list[str]] = {}
             for k, mode in want.items():
                 if sent.get(k) != mode:
                     by_mode.setdefault(mode, []).append(k)
             for mode, keys in by_mode.items():
                 for i in range(0, len(keys), BATCH):
-                    self._send(build_request("sub", keys[i:i + BATCH], mode))
+                    self._subscribe(keys[i:i + BATCH], mode)
         except websocket.WebSocketException as exc:
             log.warning("subscription send failed: %s", exc)
             return
@@ -127,7 +145,7 @@ class MarketFeed:
         if self.thread and self.thread.is_alive():
             return
         self.stop_flag.clear()
-        self.thread = threading.Thread(target=self._run, name="upstox-feed", daemon=True)
+        self.thread = threading.Thread(target=self._run, name=f"{self.name}-feed", daemon=True)
         self.thread.start()
 
     def stop(self):
@@ -175,9 +193,10 @@ class MarketFeed:
 
     def _on_message(self, ws, message):
         if isinstance(message, str):
+            self.on_text(message)
             return
         try:
-            ticks = decode(message)
+            ticks = self.decode(message)
         except Exception as exc:  # noqa: BLE001 - never kill the socket on one bad frame
             log.warning("could not decode feed message: %s", exc)
             return

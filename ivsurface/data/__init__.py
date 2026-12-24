@@ -1,1 +1,1 @@
-"""Market data sources: Upstox (live) and a synthetic demo market."""
+"""Market data sources: Upstox and Zerodha (live) and a synthetic demo market."""
