@@ -1,9 +1,8 @@
 Live implied volatility surfaces for NSE and BSE F&O, using your own Upstox or Zerodha (Kite Connect) account.
 
-**New in 1.2.1:**
+**New in 1.2.2:**
 
-- **Zerodha (Kite Connect) support.** The connect dialog has a new **Broker** box. Choose Upstox or Zerodha, then enter that broker's API key and secret. Zerodha live quotes need the paid Kite Connect plan; the free Personal plan does not include market data, and the app shows a message saying so.
-- Zerodha logins end every day at 6:00 AM (Upstox at 3:30 AM). With **Remember on this computer** ticked, the app opens your broker's login page as soon as it starts.
+- **The app no longer opens your browser by itself.** With saved API details, it used to open your broker's login page as soon as it started. It now shows a small login window, and the browser opens only when you click **Log in with Upstox** (or Zerodha).
 
 **Download `IVSurfaceStudio.exe` below and double-click it.** No Python or other install needed (Windows 10/11, 64-bit).
 
