@@ -251,11 +251,11 @@ class MainWindow(QMainWindow):
         if sess and sess.valid:
             self.connect_session(sess)
         else:
-            # API details saved: go straight to the broker's login page (logins end every morning).
-            QTimer.singleShot(150, lambda: self.prompt_login(quick=True, auto=True))
+            # API details saved: show just the login button (logins end every morning).
+            QTimer.singleShot(150, lambda: self.prompt_login(quick=True))
 
-    def prompt_login(self, message: str = "", quick: bool = False, auto: bool = False):
-        dlg = ConnectDialog(self.prefs, self.secrets, self, message, quick=quick, auto=auto)
+    def prompt_login(self, message: str = "", quick: bool = False):
+        dlg = ConnectDialog(self.prefs, self.secrets, self, message, quick=quick)
         if dlg.exec() != ConnectDialog.DialogCode.Accepted:
             if self.kind is None:
                 self.set_state("idle", "Not connected. Use Account > Connect, or Account > Use demo data.")

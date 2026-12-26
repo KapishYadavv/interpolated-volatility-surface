@@ -84,7 +84,7 @@ def test_demo_end_to_end(qapp, tmp_path, monkeypatch):
         win.close()
 
 
-def test_quick_login_opens_browser_straight_away(qapp, tmp_path, monkeypatch):
+def test_quick_login_opens_browser_only_on_click(qapp, tmp_path, monkeypatch):
     monkeypatch.setenv("APPDATA", str(tmp_path))
     from ivsurface.data import login
     from ivsurface.data.settings import Preferences, SecretStore
@@ -96,11 +96,32 @@ def test_quick_login_opens_browser_straight_away(qapp, tmp_path, monkeypatch):
     secrets = SecretStore(tmp_path / "s.bin")
     secrets.set(api_secret="SECRET", last_user="Test User")
 
-    dlg = ConnectDialog(prefs, secrets, quick=True, auto=True)
+    # Launching the app shows the compact login dialog without touching the browser.
+    from ivsurface.gui.main_window import MainWindow
+    win = MainWindow(prefs, secrets)
+    shown = []
+
+    def close_dialog():
+        dlg = QApplication.activeModalWidget()
+        if isinstance(dlg, ConnectDialog):
+            shown.append((dlg.quick, dlg.flow))
+            dlg.reject()
+
+    try:
+        win.start()
+        QTimer.singleShot(1000, close_dialog)
+        assert _wait_for(lambda: bool(shown), 5000)
+        assert shown == [(True, None)] and opened == []
+    finally:
+        win.close()
+
+    dlg = ConnectDialog(prefs, secrets, quick=True)
     dlg.show()
     try:
         assert dlg.quick and not dlg.details.isVisible()
-        assert _wait_for(lambda: len(opened) == 1, 3000) and "client_id=KEY" in opened[0]
+        assert dlg.login_btn.text() == "Log in with Upstox"
+        dlg.login_btn.click()
+        assert len(opened) == 1 and "client_id=KEY" in opened[0]
         assert dlg.login_btn.text() == "Open login page again"
         dlg.login_btn.click()   # tab closed by mistake: same attempt, page opened again
         assert len(opened) == 2 and opened[1] == opened[0]

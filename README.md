@@ -82,8 +82,8 @@ include market data, and the app shows a message saying so if your app is on it.
 Zerodha sessions end every day at 6:00 AM.
 
 With either broker you log in once per day. With **Remember on this computer** ticked,
-you only re-enter the key and secret if you change them, and the app opens your broker's
-login page as soon as it starts.
+you only re-enter the key and secret if you change them: when the app starts, click
+**Log in with Upstox** (or Zerodha) and your browser opens the login page.
 
 No account yet? Click **Try with demo data** to explore the app with synthetic prices.
 

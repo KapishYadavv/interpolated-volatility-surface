@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import threading
 
-from PySide6.QtCore import QObject, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QObject, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QGroupBox, QHBoxLayout,
                                QLabel, QLayout, QLineEdit, QMessageBox, QPushButton, QSpinBox, QTextBrowser, QVBoxLayout,
@@ -132,12 +132,12 @@ def has_saved_login(prefs: Preferences, secrets: SecretStore, broker: str | None
 class ConnectDialog(QDialog):
     """Picks the broker, collects API key/secret and runs the browser login. Result: session or demo.
 
-    ``quick`` (when the API details are already saved) shows only the login step;
-    ``auto`` also opens the broker's login page straight away.
+    ``quick`` (when the API details are already saved) shows only the login step.
+    The browser only ever opens on a click: a page appearing by itself looks like malware.
     """
 
     def __init__(self, prefs: Preferences, secrets: SecretStore, parent=None, message: str = "",
-                 quick: bool = False, auto: bool = False):
+                 quick: bool = False):
         super().__init__(parent)
         self.prefs, self.secrets = prefs, secrets
         self.session: Session | None = None
@@ -253,8 +253,6 @@ class ConnectDialog(QDialog):
 
         self.runner = _LoginRunner()
         self.runner.finished.connect(self._done)
-        if self.quick and auto:
-            QTimer.singleShot(0, self._login)
 
     def _set_broker(self, broker: str):
         """Point every broker-specific label and field at ``broker``."""
@@ -267,7 +265,8 @@ class ConnectDialog(QDialog):
         last = self.secrets.get("last_user", "")
         who = f" Account: {last}." if last and not self.prefs.hide_account_name else ""
         self.quick_lbl.setText(f"Your API details are saved. {name} logins end every day at {info.session_end}, "
-                               f"so {name} asks you to log in once each morning." + who)
+                               f"so {name} asks you to log in once each morning. Click Log in with {name} to open "
+                               "its login page in your browser." + who)
         self.intro_lbl.setText(f"You need a {name} API app (no coding involved). This is a one-time setup and "
                                "takes about two minutes.")
         self.step1_lbl.setText(f"1.  Open the {name} developer page and create a new app.")
